@@ -110,6 +110,45 @@ describe("receipt OCR field extraction", () => {
     ).toBe("マツモト 西小路店");
   });
 
+  it("pairs a brand and branch when OCR has no bounding boxes", () => {
+    expect(extractShopName([
+      { text: "FamilyMart", confidence: 75 },
+      { text: "五条 大宮店", confidence: 95 },
+      { text: "合計 ¥755", confidence: 95 },
+    ])).toBe("FamilyMart 五条 大宮店");
+  });
+
+  it.each([
+    "牛乳 198",
+    "期間限定ケーキ 398",
+    "米菓\t8",
+  ])("does not attach an unmarked product price to the shop: %s", (productLine) => {
+    expect(extractShopName([
+      { text: productLine, confidence: 90 },
+      { text: "西小路店", confidence: 95 },
+      { text: "合計 ¥755", confidence: 95 },
+    ])).toBe("西小路店");
+  });
+
+  it.each(["AMBER  365", "スーパー 24"])(
+    "keeps a number inside a plausible brand when spacing resembles a price: %s",
+    (brandLine) => {
+      expect(extractShopName([
+        { text: brandLine, confidence: 90 },
+        { text: "西小路店", confidence: 95 },
+        { text: "合計 ¥755", confidence: 95 },
+      ])).toBe(`${brandLine.replace(/\s+/g, " ")} 西小路店`);
+    },
+  );
+
+  it("does not prepend an unrelated Japanese product to a completed shop name", () => {
+    expect(extractShopName([
+      { text: "牛乳", confidence: 60 },
+      { text: "松本 西小路店", confidence: 95 },
+      { text: "合計 ¥755", confidence: 95 },
+    ])).toBe("松本 西小路店");
+  });
+
   it("does not mistake contact and business-hour text for the shop name", () => {
     expect(
       extractShopName([
