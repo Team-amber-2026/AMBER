@@ -38,6 +38,7 @@ const bareAmountLine = /^(?:[¥￥Y\\]\s*)?\d{1,3}(?:[,.]\s?\d{3})*(?:[,.]?\d+)?
 const nonShopNameLine = /(?:単行本|領収書|領収証|レシート|商品名|品名|品目|明細|小計|税額|お預り|おつり|登録番号|適格請求書|[TＴ]\d{13}|ありがとう\s*ござい(?:ます|ました)?|(?:予め\s*)?ご了承ください(?:ませ)?|くださいませ|お電話|お問い合わせ|営業日|営業時間|午前|午後|させて頂いて|させていただいて|頂いております|いただいております)/;
 const shopGreetingLine = /^(?:いらっしゃいませ|ようこそ|またのお越し)/;
 const latinBrandPrefix = /^[A-Za-z0-9][A-Za-z0-9&.'’ -]*/;
+const genericProductName = /^(?:牛乳|豆乳|食パン|パン|卵|たまご|ヨーグルト|チーズ|バナナ|おにぎり|弁当|お茶|水|ケーキ|菓子|米菓|飲料|ジュース|サラダ|惣菜|アイス|スープ|麺|肉|魚)$/;
 // Keep enough pixels for small receipt characters. The previous 2200px limit
 // could reduce a typical 3024x4032 phone photo to roughly 1650x2200.
 const maxReceiptImageSide = 3200;
@@ -45,6 +46,7 @@ const maxReceiptImagePixels = 6_000_000;
 const focusedReceiptImageSide = 4200;
 const focusedReceiptImagePixels = 8_000_000;
 const shopHeaderHeightRatio = 0.45;
+const unverifiedBranchConfidence = 65;
 const totalRegionStartRatio = 0.5;
 
 let progressListener: ProgressListener | null = null;
@@ -439,7 +441,7 @@ async function runReceiptOcrExclusive(
     // Candidate selection is field-specific. Agreement across independent
     // preprocessing passes is stronger evidence than one high OCR confidence
     // value, and header candidates get an explicit layout bonus for shop names.
-    const shopCandidate = resolveReceiptFieldCandidate([
+    const shopCandidate = resolveShopName([
       { candidate: extractShopNameCandidate(originalLines) },
       ...(enhancedLines.length > 0
         ? [{ candidate: extractShopNameCandidate(enhancedLines) }]
@@ -453,10 +455,7 @@ async function runReceiptOcrExclusive(
       ...(invertedHeaderLines.length > 0
         ? [{ candidate: extractShopNameCandidate(invertedHeaderLines), fromHeader: true }]
         : []),
-    ], {
-      matches: areSimilarShopCandidates,
-      select: selectShopRepresentation,
-    });
+    ]);
     const dateCandidate = resolveReceiptFieldCandidate([
       { candidate: extractDateCandidate(originalText, originalLines, originalResult.data.confidence) },
       ...(enhancedResult
@@ -684,11 +683,6 @@ function isReceiptProductName(name: string) {
     !/^(?:TEL\b|FAX\b|電話|現金|お?預[りか]|お?釣り|おつり|郵便番号|取引番号|登録番号|領収[書証]$|レシート$)/i.test(name) &&
     !/^\d+\s*(?:個|点|品|件)$/.test(name) &&
     !extractPurchasedAt(name);
-}
-
-function isLikelyProductName(value: string) {
-  const compact = value.normalize("NFKC").replace(/\s+/g, "");
-  return /(?:牛乳|豆乳|食パン|パン|卵|たまご|ヨーグルト|チーズ|バナナ|おにぎり|弁当|お茶|水|ケーキ|菓子|米菓|飲料|ジュース|サラダ|惣菜|アイス|スープ|麺|肉|魚)/.test(compact);
 }
 
 function parseReceiptProductPrice(text: string) {
@@ -923,6 +917,36 @@ export function extractShopName(lines: OCRLine[]) {
   return extractShopNameCandidate(lines).value;
 }
 
+function resolveShopName(entries: ReceiptCandidate<string>[]): FieldCandidate<string> {
+  const selected = resolveReceiptFieldCandidate(entries, {
+    matches: areSimilarShopCandidates,
+    select: selectShopRepresentation,
+  });
+  if (!selected.value || !isJapaneseBrandLine(selected.value)) {
+    return selected;
+  }
+
+  // A second pass may have read just the start of the same name. Keep the
+  // longer reading without treating that partial text as proof of a brand.
+  const longerReadings = new Map<string, FieldCandidate<string>>();
+  for (const { candidate } of entries) {
+    if (!candidate.value || candidate.shopNameParts ||
+        !getCorroboratedJapaneseBranch(candidate.value, selected.value)) {
+      continue;
+    }
+    const key = normalizeReceiptFieldValue(candidate.value);
+    const existing = longerReadings.get(key);
+    if (!existing || candidate.confidence > existing.confidence) {
+      longerReadings.set(key, {
+        value: candidate.value,
+        confidence: Math.min(unverifiedBranchConfidence, candidate.confidence),
+      });
+    }
+  }
+
+  return longerReadings.size === 1 ? [...longerReadings.values()][0] : selected;
+}
+
 function resolveReceiptFieldCandidate<T extends string | number>(
   entries: ReceiptCandidate<T>[],
   spelling?: {
@@ -1092,14 +1116,15 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
       candidate === branchCandidate || canPairShopLines(candidate, branchCandidate),
     )
     : candidates;
-  const brandCandidate = [...nameCandidates]
+  const brandCandidates = nameCandidates
     .filter((candidate) =>
       candidate !== branchCandidate &&
       (isLatinBrandLine(candidate.text) || isJapaneseBrandLine(candidate.text)),
     )
     .sort((candidateA, candidateB) =>
       candidateB.score - candidateA.score || candidateA.top - candidateB.top,
-    )[0];
+    );
+  const brandCandidate = brandCandidates[0];
 
   const inlineBrand = branchCandidate ? getLatinBrandPart(branchCandidate.text) : "";
   const inlineBranch = inlineBrand ? getBranchPart(branchCandidate.text, inlineBrand) : "";
@@ -1116,25 +1141,19 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
     };
   }
 
-  const inlineJapaneseParts = branchCandidate
-    ? getJapaneseInlineShopParts(branchCandidate.text)
-    : undefined;
-  if (
-    branchCandidate &&
-    inlineJapaneseParts &&
-    (!brandCandidate ||
-      normalizeReceiptFieldValue(brandCandidate.text) === normalizeReceiptFieldValue(inlineJapaneseParts.brand))
-  ) {
-    return {
-      value: `${inlineJapaneseParts.brand} ${inlineJapaneseParts.branch}`.slice(0, 255),
-      confidence: branchCandidate.confidence,
-      shopNameConfidence: {
-        brand: brandCandidate?.confidence ?? branchCandidate.confidence,
-        branch: branchCandidate.confidence,
-      },
-      shopNameParts: inlineJapaneseParts,
-      shopNameHasBrand: true,
-    };
+  if (branchCandidate) {
+    for (const candidate of brandCandidates) {
+      const inlineJapaneseBranch = getCorroboratedJapaneseBranch(branchCandidate.text, candidate.text);
+      if (inlineJapaneseBranch) {
+        return {
+          value: branchCandidate.text.slice(0, 255),
+          confidence: branchCandidate.confidence,
+          shopNameConfidence: { brand: candidate.confidence, branch: branchCandidate.confidence },
+          shopNameParts: { brand: candidate.text, branch: inlineJapaneseBranch },
+          shopNameHasBrand: true,
+        };
+      }
+    }
   }
 
   if (
@@ -1178,16 +1197,18 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
   return {
     value: selected.text.slice(0, 255),
     confidence: selectedIsBranchOnly
-      ? Math.min(65, selected.confidence)
+      ? Math.min(unverifiedBranchConfidence, selected.confidence)
       : selected.confidence,
   };
 }
 
 function hasNumberedBrandEvidence(name: string) {
   const retailerName = /(?:スーパー|マート|コンビニ|ストア|商店|市場|薬局|マーケット|銀行|\b(?:mart|market|store|shop))$/i;
+  const productLabel = name.replace(/\s+/g, "").replace(/^(?:期間限定|季節限定|数量限定|新商品|特売)+/, "");
   // A compact name can carry a number in either script. A longer phrase with
   // a bare amount needs more evidence, such as a retail descriptor.
-  return (isLatinBrandLine(name) || isJapaneseBrandLine(name)) &&
+  return !genericProductName.test(productLabel) &&
+    (isLatinBrandLine(name) || isJapaneseBrandLine(name)) &&
     (retailerName.test(name) || /^[\p{L}\p{N}&.'’・-]+$/u.test(name));
 }
 
@@ -1200,18 +1221,21 @@ function isJapaneseBrandLine(value: string) {
   const compact = value.normalize("NFKC").replace(/\s+/g, "");
   return /[ぁ-ゖァ-ヶ一-龯々〆ヵヶ]/.test(compact) &&
     !isReadableBranchLine(compact) &&
-    !isLikelyProductName(compact) &&
+    !genericProductName.test(compact) &&
     !nonShopNameLine.test(compact) &&
     !/(?:です|ます|ました|ません|ください|ませ)$/.test(compact);
 }
 
-function getJapaneseInlineShopParts(value: string) {
-  const match = /^(.+?)\s+(.+)$/.exec(value.normalize("NFKC").trim());
-  if (!match || !isJapaneseBrandLine(match[1]) ||
-    !isReadableBranchLine(match[2].replace(/\s+/g, ""))) {
-    return undefined;
+function getCorroboratedJapaneseBranch(value: string, brand: string) {
+  // A space can split a place name. Only use a boundary corroborated by a brand line.
+  const brandKey = normalizeReceiptFieldValue(brand);
+  for (const separator of value.matchAll(/\s+/g)) {
+    if (normalizeReceiptFieldValue(value.slice(0, separator.index)) === brandKey) {
+      const branch = value.slice(separator.index + separator[0].length);
+      return isReadableBranchLine(normalizeReceiptFieldValue(branch)) ? branch : "";
+    }
   }
-  return { brand: match[1].trim(), branch: match[2].trim() };
+  return "";
 }
 
 function isLatinBrandLine(value: string) {
@@ -1230,12 +1254,6 @@ function getShopBrandPart(value: string, shopNameParts?: { brand: string; branch
   if (latinBrand) {
     return latinBrand;
   }
-  const japaneseParts = /^(.+?)\s+(.+)$/.exec(value.normalize("NFKC").trim());
-  if (japaneseParts &&
-    isJapaneseBrandLine(japaneseParts[1]) &&
-    isReadableBranchLine(japaneseParts[2].replace(/\s+/g, ""))) {
-    return japaneseParts[1].trim();
-  }
   return isJapaneseBrandLine(value) ? value.trim() : "";
 }
 
@@ -1244,15 +1262,7 @@ function getShopBranchPart(value: string, shopNameParts?: { brand: string; branc
     return shopNameParts.branch;
   }
   const brand = getLatinBrandPart(value);
-  if (brand) {
-    return getBranchPart(value, brand);
-  }
-  const japaneseParts = /^(.+?)\s+(.+)$/.exec(value.normalize("NFKC").trim());
-  return japaneseParts &&
-    isJapaneseBrandLine(japaneseParts[1]) &&
-    isReadableBranchLine(japaneseParts[2].replace(/\s+/g, ""))
-    ? japaneseParts[2].trim()
-    : "";
+  return brand ? getBranchPart(value, brand) : "";
 }
 
 function areSimilarShopCandidates(left: ReceiptFieldVote<string>, right: ReceiptFieldVote<string>) {
@@ -1343,7 +1353,7 @@ function selectShopRepresentation(votes: ReceiptFieldVote<string>[]): FieldCandi
     !bestSpelling.shopNameHasBrand;
   return {
     value,
-    confidence: branchOnly ? Math.min(65, confidence) : confidence,
+    confidence: branchOnly ? Math.min(unverifiedBranchConfidence, confidence) : confidence,
     ...(brand && branchValue
       ? {
         shopNameConfidence: {

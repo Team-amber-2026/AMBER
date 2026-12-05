@@ -635,6 +635,58 @@ describe("receipt OCR recognition passes", () => {
     expect((await runReceiptOcr(image)).shop_name).toBe("FamilyMart 五条大宮店");
   });
 
+  it.each(["ジャパン", "肉のハナマサ", "清水", "ジャパン 365"].flatMap((brand) =>
+    [true, false].map((withBlocks) => ({ brand, withBlocks })),
+  ))("keeps $brand and its branch (with blocks: $withBlocks)", async ({ brand, withBlocks }) => {
+    const image = mockReceiptImage();
+    const text = `${brand}\n西小路店\n合計 ¥755`;
+    const fullPage = withBlocks ? mockOcrResultWithLines(text, 90) : { data: { text, confidence: 90 } };
+    recognize
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValue({ data: { text: "", confidence: 0 } });
+
+    expect((await runReceiptOcr(image)).shop_name).toBe(`${brand} 西小路店`);
+  });
+
+  it.each([true, false])("caps a spaced branch without a proven brand (with blocks: %s)", async (withBlocks) => {
+    const image = mockReceiptImage();
+    const text = "五条 大宮店\n合計 ¥755";
+    const fullPage = withBlocks ? mockOcrResultWithLines(text, 90) : { data: { text, confidence: 90 } };
+    recognize
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValue({ data: { text: "", confidence: 0 } });
+
+    expect(await runReceiptOcr(image)).toMatchObject({
+      shop_name: "五条 大宮店",
+      field_confidence: { shop_name: 65 },
+    });
+  });
+
+  it.each([
+    ["マツモト", "マツモト 西小路店"],
+    ["五条", "五条 大宮店"],
+  ])("keeps %s in the longer OCR reading without certifying the split", async (prefix, name) => {
+    const image = mockReceiptImage();
+    const fullPage = mockOcrResultWithLines(`${name}\n合計 ¥755`, 90);
+    const header = mockOcrResultWithLines(prefix, 100);
+    recognize
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(header)
+      .mockResolvedValueOnce(header)
+      .mockResolvedValue({ data: { text: "", confidence: 0 } });
+
+    expect(await runReceiptOcr(image)).toMatchObject({
+      shop_name: name,
+      field_confidence: { shop_name: 65 },
+    });
+  });
+
   it.each([
     ["FamilyMart", "五条 大宮店"],
     ["マツモト", "西大路 大宮店"],
