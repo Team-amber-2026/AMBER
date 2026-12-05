@@ -691,28 +691,6 @@ function isLikelyProductName(value: string) {
   return /(?:牛乳|豆乳|食パン|パン|卵|たまご|ヨーグルト|チーズ|バナナ|おにぎり|弁当|お茶|水|ケーキ|菓子|米菓|飲料|ジュース|サラダ|惣菜|アイス|スープ|麺|肉|魚)/.test(compact);
 }
 
-function hasUnmarkedShopPrice(name: string, text: string) {
-  const normalizedName = name.normalize("NFKC").trim();
-  const normalizedText = text.normalize("NFKC");
-  if (!/(?:^|\s)\d{1,4}(?:[,.]\s?\d{3})?\s*$/.test(normalizedText)) {
-    return false;
-  }
-
-  // A bare number is ambiguous. Keep plausible brand lines out of the
-  // product filter; the OCR pass can still use their layout and repetition.
-  if (
-    isLatinBrandLine(normalizedName) ||
-    isJapaneseBrandLine(normalizedName) ||
-    /(?:スーパー|マート|コンビニ|ストア|商店|市場|薬局|銀行)/.test(normalizedName)
-  ) {
-    return false;
-  }
-
-  // Product vocabulary is only a strong signal; the spacing/column signal
-  // below also catches unseen product names and one- or two-digit prices.
-  return isLikelyProductName(normalizedName) || /(?:\t|\s{1,})\d/.test(normalizedText);
-}
-
 function parseReceiptProductPrice(text: string) {
   const markedPrice = [...text.matchAll(/(?:[¥\\]|(?<![A-Za-z])Y)\s*(\d{1,3}(?:[,.]\s?\d{3})+|\d+)/gi)].at(-1);
   const match = markedPrice ?? /(\d{1,3}(?:[,.]\s?\d{3})+|\d+)\s*(円)?(?:\s*[※*)])?$/.exec(text);
@@ -733,12 +711,7 @@ function parseReceiptProductPrice(text: string) {
   const name = `${prefix.trim()} ${nameSuffix}`.trim();
   const amount = Number(digits.replace(/[\s,.]/g, ""));
   return Number.isSafeInteger(amount) && amount > 0
-    ? {
-      name,
-      amount,
-      hasPriceEvidence: Boolean(markedPrice || yen),
-      hasCurrency: Boolean(markedPrice || yen),
-    }
+    ? { name, amount, hasPriceEvidence: Boolean(markedPrice || yen) }
     : null;
 }
 
@@ -748,6 +721,7 @@ function extractReceiptProductRows(lines: string[]) {
   const rows: Array<{
     lineIndex: number;
     name: string;
+    printedName: string;
     amount: number;
     text: string;
     hasPriceEvidence: boolean;
@@ -768,9 +742,10 @@ function extractReceiptProductRows(lines: string[]) {
       rows.push({
         lineIndex: index,
         name: normalizedName,
+        printedName: name,
         amount: price.amount,
         text: inlinePrice ? text : `${text}\n${lines[index + 1].trim()}`,
-        hasPriceEvidence: price.hasPriceEvidence,
+        hasPriceEvidence: price.hasPriceEvidence || !inlinePrice,
       });
     }
   }
@@ -951,7 +926,7 @@ export function extractShopName(lines: OCRLine[]) {
 function resolveReceiptFieldCandidate<T extends string | number>(
   entries: ReceiptCandidate<T>[],
   spelling?: {
-    matches: (left: T, right: T) => boolean;
+    matches: (left: ReceiptFieldVote<T>, right: ReceiptFieldVote<T>) => boolean;
     select: (votes: ReceiptFieldVote<T>[]) => FieldCandidate<T>;
   },
 ): FieldCandidate<T> {
@@ -966,14 +941,14 @@ function resolveReceiptFieldCandidate<T extends string | number>(
       continue;
     }
 
+    const vote = { ...candidate, value, fromHeader };
     const key = normalizeReceiptFieldValue(value);
     const exactGroup = groups.get(key);
     const group = exactGroup ?? (spelling
       ? [...groups.values()].find((votes) =>
-        votes.every((vote) => spelling.matches(vote.value, value)),
+        votes.every((otherVote) => spelling.matches(otherVote, vote)),
       )
       : undefined);
-    const vote = { ...candidate, value, fromHeader };
     if (group) {
       group.push(vote);
     } else {
@@ -1042,12 +1017,6 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
       .map((row) => [row.lineIndex, row]),
   );
 
-  const pricedProductLines = new Set(
-    extractReceiptProductRows(lines.map(({ text }) => text))
-      .filter((row) => row.hasPriceEvidence || hasUnmarkedShopPrice(row.name, row.text))
-      .map((row) => row.text.split("\n", 1)[0].normalize("NFKC").replace(/\s+/g, " ").trim()),
-  );
-
   const candidates = lines.flatMap((line, index) => {
     const text = cleanShopName(line.text);
     const compactText = text.replace(/\s+/g, "");
@@ -1058,10 +1027,6 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
       return [];
     }
     if (nonShopNameLine.test(compactText) || shopGreetingLine.test(compactText)) {
-      return [];
-    }
-    const normalizedLineText = line.text.normalize("NFKC").replace(/\s+/g, " ").trim();
-    if (pricedProductLines.has(normalizedLineText) && !isReadableBranchLine(compactText)) {
       return [];
     }
     if (/(?:TEL|〒|領収書|領収証|レシート|商品名|品名|品目|明細|小計|税額|お預り|おつり|営業時間|ありがとうございました|お買い上げ|登録番号|適格請求書|担当|レジ|ポイント|クーポン|\d{2,4}[-ー]\d{2,4}|[都道府県市区町丁目番地])/i.test(compactText)) {
@@ -1076,12 +1041,11 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
       line.height !== undefined &&
       line.height >= Math.max(baselineHeight * 1.3, 18);
     const productRow = productRowsByLine.get(index);
-    if (productRow && !isReadableBranchLine(compactText)) {
-      // For shop extraction, a bare price is ambiguous when the line also looks like a brand.
-      if (productRow.hasPriceEvidence ||
-          !hasNumberedBrandEvidence(text, productRow.name, hasDistinctiveSize)) {
-        return [];
-      }
+    if (
+      productRow && !isReadableBranchLine(compactText) &&
+      (productRow.hasPriceEvidence || !hasNumberedBrandEvidence(productRow.printedName))
+    ) {
+      return [];
     }
     // Store names printed in the same size as item names are often returned
     // with a lower confidence. Do not discard them just because they have no
@@ -1219,10 +1183,12 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
   };
 }
 
-function hasNumberedBrandEvidence(text: string, name: string, hasDistinctiveSize: boolean) {
-  return isLatinBrandLine(text) ||
-    (isJapaneseBrandLine(text) && !isLikelyProductName(name) &&
-      (hasDistinctiveSize || /(?:スーパー|マート|コンビニ|ストア|商店|薬局|マーケット)$/.test(name)));
+function hasNumberedBrandEvidence(name: string) {
+  const retailerName = /(?:スーパー|マート|コンビニ|ストア|商店|市場|薬局|マーケット|銀行|\b(?:mart|market|store|shop))$/i;
+  // A compact name can carry a number in either script. A longer phrase with
+  // a bare amount needs more evidence, such as a retail descriptor.
+  return (isLatinBrandLine(name) || isJapaneseBrandLine(name)) &&
+    (retailerName.test(name) || /^[\p{L}\p{N}&.'’・-]+$/u.test(name));
 }
 
 function isReadableBranchLine(value: string) {
@@ -1289,15 +1255,15 @@ function getShopBranchPart(value: string, shopNameParts?: { brand: string; branc
     : "";
 }
 
-function areSimilarShopCandidates(left: string, right: string) {
-  const leftBrand = getShopBrandPart(left);
-  const rightBrand = getShopBrandPart(right);
+function areSimilarShopCandidates(left: ReceiptFieldVote<string>, right: ReceiptFieldVote<string>) {
+  const leftBrand = getShopBrandPart(left.value, left.shopNameParts);
+  const rightBrand = getShopBrandPart(right.value, right.shopNameParts);
   if (!leftBrand || !rightBrand) {
     return false;
   }
 
-  const leftBranch = getShopBranchPart(left);
-  const rightBranch = getShopBranchPart(right);
+  const leftBranch = getShopBranchPart(left.value, left.shopNameParts);
+  const rightBranch = getShopBranchPart(right.value, right.shopNameParts);
   if (
     leftBranch && rightBranch &&
     normalizeReceiptFieldValue(leftBranch) !== normalizeReceiptFieldValue(rightBranch)
@@ -1353,7 +1319,7 @@ function selectShopRepresentation(votes: ReceiptFieldVote<string>[]): FieldCandi
   const branch = votes.filter((vote) =>
     getShopBranchPart(vote.value, vote.shopNameParts) &&
     getShopBrandPart(vote.value, vote.shopNameParts).length > 0 &&
-    areSimilarShopCandidates(vote.value, bestSpelling.value),
+    areSimilarShopCandidates(vote, bestSpelling),
   )
     .sort((left, right) =>
       (right.shopNameConfidence?.branch ?? right.confidence) -

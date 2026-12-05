@@ -655,12 +655,14 @@ describe("receipt OCR recognition passes", () => {
   );
 
   it.each([
+    { line: "CORN FLAKES  398", shopName: "西小路店" },
     { line: "期間限定ケーキ 398", shopName: "西小路店" },
     { line: "米菓  98", shopName: "西小路店" },
     { line: "米菓\t8", shopName: "西小路店" },
     { line: "AMBER 365", shopName: "AMBER 365 西小路店" },
     { line: "AMBER  365", shopName: "AMBER 365 西小路店" },
     { line: "AMBER\t365", shopName: "AMBER 365 西小路店" },
+    { line: "アンバー 365", shopName: "アンバー 365 西小路店" },
   ].flatMap((sample) => [true, false].map((withBlocks) => ({ ...sample, withBlocks }))))(
     "extracts $shopName from $line (with blocks: $withBlocks)",
     async ({ line, shopName, withBlocks }) => {
@@ -681,6 +683,52 @@ describe("receipt OCR recognition passes", () => {
       }
     },
   );
+
+  it.each([true, false])("keeps a numbered Japanese brand on its own (with blocks: %s)", async (withBlocks) => {
+    const image = mockReceiptImage();
+    const text = "アンバー 365\n合計 ¥755";
+    const fullPage = withBlocks ? mockOcrResultWithLines(text, 90) : { data: { text, confidence: 90 } };
+    recognize
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValue({ data: { text: "", confidence: 0 } });
+
+    expect((await runReceiptOcr(image)).shop_name).toBe("アンバー 365");
+  });
+
+  it("keeps the branch when a focused pass reads only the numbered Japanese brand", async () => {
+    const image = mockReceiptImage();
+    const fullPage = mockOcrResultWithLines("アンバー 365\n西小路店\n合計 ¥755", 60);
+    const header = mockOcrResultWithLines("アンバー 365", 100);
+    recognize
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(header)
+      .mockResolvedValueOnce(header)
+      .mockResolvedValue({ data: { text: "", confidence: 0 } });
+
+    expect((await runReceiptOcr(image)).shop_name).toBe("アンバー 365 西小路店");
+  });
+
+  it("does not use a larger item line as the shop brand", async () => {
+    const image = mockReceiptImage();
+    const product = "期間限定ケーキ  398";
+    const fullPage = mockOcrResultWithLines(`${product}\n西小路店\n合計 ¥755`, 90);
+    const item = fullPage.data.blocks[0].paragraphs[0].lines[0];
+    item.bbox.y1 = item.bbox.y0 + 40;
+    recognize
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValue({ data: { text: "", confidence: 0 } });
+
+    const result = await runReceiptOcr(image);
+    expect(result.shop_name).toBe("西小路店");
+    expect(result.field_confidence.shop_name).toBeLessThan(70);
+    expect(result.raw_ocr_text).toContain(product);
+  });
 
   it.each([
     ["FamilyMart\n五条 大宮店", "FamilyMart 五条 大宮店"],
