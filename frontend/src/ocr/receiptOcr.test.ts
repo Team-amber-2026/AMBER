@@ -597,6 +597,53 @@ describe("receipt OCR recognition passes", () => {
   });
 
   it.each([
+    ["FamilyMart", "五条 大宮店"],
+    ["マツモト", "西大路 大宮店"],
+  ].flatMap(([brand, branch]) => [19, 20, 21].map((gap) => ({ brand, branch, gap }))))(
+    "keeps $brand before a spaced branch when the confidence gap is $gap",
+    async ({ brand, branch, gap }) => {
+      const image = mockReceiptImage();
+      const fullPage = mockOcrResultWithLines(`${brand}\n${branch}\n合計 ¥755`, 95);
+      fullPage.data.blocks[0].paragraphs[0].lines[0].confidence = 95 - gap;
+      recognize
+        .mockResolvedValueOnce(fullPage)
+        .mockResolvedValueOnce(fullPage)
+        .mockResolvedValueOnce(fullPage)
+        .mockResolvedValue({ data: { text: "", confidence: 0 } });
+
+      expect((await runReceiptOcr(image)).shop_name).toBe(`${brand} ${branch}`);
+    },
+  );
+
+  it.each([
+    { line: "期間限定ケーキ 398", shopName: "西小路店" },
+    { line: "米菓  98", shopName: "西小路店" },
+    { line: "米菓\t8", shopName: "西小路店" },
+    { line: "AMBER 365", shopName: "AMBER 365 西小路店" },
+    { line: "AMBER  365", shopName: "AMBER 365 西小路店" },
+    { line: "AMBER\t365", shopName: "AMBER 365 西小路店" },
+  ].flatMap((sample) => [true, false].map((withBlocks) => ({ ...sample, withBlocks }))))(
+    "extracts $shopName from $line (with blocks: $withBlocks)",
+    async ({ line, shopName, withBlocks }) => {
+      const image = mockReceiptImage();
+      const text = `${line}\n西小路店\n合計 ¥755`;
+      const fullPage = withBlocks ? mockOcrResultWithLines(text, 90) : { data: { text, confidence: 90 } };
+      recognize
+        .mockResolvedValueOnce(fullPage)
+        .mockResolvedValueOnce(fullPage)
+        .mockResolvedValueOnce(fullPage)
+        .mockResolvedValue({ data: { text: "", confidence: 0 } });
+
+      const result = await runReceiptOcr(image);
+      expect(result.shop_name).toBe(shopName);
+      expect(result.raw_ocr_text).toContain(line);
+      if (shopName === "西小路店") {
+        expect(result.field_confidence.shop_name).toBeLessThan(70);
+      }
+    },
+  );
+
+  it.each([
     ["FamilyMart\n五条 大宮店", "FamilyMart 五条 大宮店"],
     ["マツモト\n西大路 大宮店", "マツモト 西大路 大宮店"],
     ["スーパー 24\n西小路店", "スーパー 24 西小路店"],
