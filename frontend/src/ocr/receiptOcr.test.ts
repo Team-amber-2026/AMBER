@@ -688,6 +688,51 @@ describe("receipt OCR recognition passes", () => {
   });
 
   it.each([
+    { branches: [["西小路店", 90], ["西院店", 30], ["西小路店", 90]], shopName: "マツモト 西小路店", confidence: 65 },
+    { branches: [["西院店", 75], ["西小路店", 90]], shopName: "マツモト 西小路店", confidence: 59 },
+    { branches: [["西院店", 55], ["西小路店", 30]], shopName: "マツモト 西院店", confidence: 43 },
+    { branches: [["西院店", 90], ["西小路店", 90]], shopName: "マツモト", confidence: 59 },
+  ] as const)("weighs support and confidence for competing branches %j", async ({
+    branches, shopName, confidence,
+  }) => {
+    const image = mockReceiptImage();
+    const header = mockOcrResultWithLines("マツモト", 100);
+    for (const [branch, branchConfidence] of branches) {
+      recognize.mockResolvedValueOnce(mockOcrResultWithLines(
+        `マツモト ${branch}\n合計 ¥755`,
+        branchConfidence,
+      ));
+    }
+    if (branches.length === 2) {
+      recognize.mockResolvedValueOnce({ data: { text: "", confidence: 0 } });
+    }
+    recognize
+      .mockResolvedValueOnce(header)
+      .mockResolvedValueOnce(header)
+      .mockResolvedValue({ data: { text: "", confidence: 0 } });
+
+    expect(await runReceiptOcr(image)).toMatchObject({
+      shop_name: shopName,
+      field_confidence: { shop_name: confidence },
+    });
+  });
+
+  it.each([true, false])("ignores an unpriced promotional product line (with blocks: %s)", async (withBlocks) => {
+    const image = mockReceiptImage();
+    const text = "期間限定ケーキ\n松本 西小路店\n合計 ¥755";
+    const fullPage = withBlocks ? mockOcrResultWithLines(text, 90) : { data: { text, confidence: 90 } };
+    recognize
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValueOnce(fullPage)
+      .mockResolvedValue({ data: { text: "", confidence: 0 } });
+
+    const result = await runReceiptOcr(image);
+    expect(result.shop_name).toBe("松本 西小路店");
+    expect(result.raw_ocr_text).toContain("期間限定ケーキ");
+  });
+
+  it.each([
     ["FamilyMart", "五条 大宮店"],
     ["マツモト", "西大路 大宮店"],
   ].flatMap(([brand, branch]) => [19, 20, 21].map((gap) => ({ brand, branch, gap }))))(

@@ -15,6 +15,7 @@ type FieldCandidate<T> = {
   shopNameConfidence?: { brand: number; branch: number };
   shopNameParts?: { brand: string; branch: string };
   shopNameHasBrand?: true;
+  unverifiedBranchOcrConfidence?: number;
 };
 type ReceiptCandidate<T> = {
   candidate: FieldCandidate<T>;
@@ -926,25 +927,37 @@ function resolveShopName(entries: ReceiptCandidate<string>[]): FieldCandidate<st
     return selected;
   }
 
-  // A second pass may have read just the start of the same name. Keep the
-  // longer reading without treating that partial text as proof of a brand.
-  const longerReadings = new Map<string, FieldCandidate<string>>();
-  for (const { candidate } of entries) {
+  // Compare only the passes that read each longer name. A prefix-only pass
+  // does not support any particular branch or verify the name boundary.
+  const longerReadings = new Map<string, ReceiptFieldVote<string>[]>();
+  for (const { candidate, fromHeader = false } of entries) {
     if (!candidate.value || candidate.shopNameParts ||
         !getCorroboratedJapaneseBranch(candidate.value, selected.value)) {
       continue;
     }
     const key = normalizeReceiptFieldValue(candidate.value);
-    const existing = longerReadings.get(key);
-    if (!existing || candidate.confidence > existing.confidence) {
-      longerReadings.set(key, {
-        value: candidate.value,
-        confidence: Math.min(unverifiedBranchConfidence, candidate.confidence),
-      });
-    }
+    const votes = longerReadings.get(key) ?? [];
+    votes.push({
+      value: candidate.value,
+      confidence: candidate.unverifiedBranchOcrConfidence ?? candidate.confidence,
+      fromHeader,
+    });
+    longerReadings.set(key, votes);
   }
 
-  return longerReadings.size === 1 ? [...longerReadings.values()][0] : selected;
+  const [best, runnerUp] = [...longerReadings.values()].map((votes) => {
+    const representative = votes.reduce(
+      (current, vote) => vote.confidence > current.confidence ? vote : current,
+    );
+    return { value: representative.value, ...scoreReceiptFieldVotes(votes) };
+  }).sort((left, right) => right.score - left.score);
+  if (!best) {
+    return selected;
+  }
+  return {
+    value: best.score === runnerUp?.score ? selected.value : best.value,
+    confidence: Math.min(unverifiedBranchConfidence, selected.confidence, best.confidence),
+  };
 }
 
 function resolveReceiptFieldCandidate<T extends string | number>(
@@ -1050,7 +1063,8 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
     if (!text || !inHeader || datePattern.test(text) || totalKeywords.test(text)) {
       return [];
     }
-    if (nonShopNameLine.test(compactText) || shopGreetingLine.test(compactText)) {
+    if (nonShopNameLine.test(compactText) || shopGreetingLine.test(compactText) ||
+        isGenericProductLabel(compactText)) {
       return [];
     }
     if (/(?:TEL|〒|領収書|領収証|レシート|商品名|品名|品目|明細|小計|税額|お預り|おつり|営業時間|ありがとうございました|お買い上げ|登録番号|適格請求書|担当|レジ|ポイント|クーポン|\d{2,4}[-ー]\d{2,4}|[都道府県市区町丁目番地])/i.test(compactText)) {
@@ -1199,16 +1213,15 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
     confidence: selectedIsBranchOnly
       ? Math.min(unverifiedBranchConfidence, selected.confidence)
       : selected.confidence,
+    ...(selectedIsBranchOnly ? { unverifiedBranchOcrConfidence: selected.confidence } : {}),
   };
 }
 
 function hasNumberedBrandEvidence(name: string) {
   const retailerName = /(?:スーパー|マート|コンビニ|ストア|商店|市場|薬局|マーケット|銀行|\b(?:mart|market|store|shop))$/i;
-  const productLabel = name.replace(/\s+/g, "").replace(/^(?:期間限定|季節限定|数量限定|新商品|特売)+/, "");
   // A compact name can carry a number in either script. A longer phrase with
   // a bare amount needs more evidence, such as a retail descriptor.
-  return !genericProductName.test(productLabel) &&
-    (isLatinBrandLine(name) || isJapaneseBrandLine(name)) &&
+  return (isLatinBrandLine(name) || isJapaneseBrandLine(name)) &&
     (retailerName.test(name) || /^[\p{L}\p{N}&.'’・-]+$/u.test(name));
 }
 
@@ -1217,11 +1230,16 @@ function isReadableBranchLine(value: string) {
     /(?:店|商店|ストア|マーケット|薬局|銀行)$/.test(value);
 }
 
+function isGenericProductLabel(compact: string) {
+  const productLabel = compact.replace(/^(?:期間限定|季節限定|数量限定|新商品|特売)+/, "");
+  return genericProductName.test(productLabel);
+}
+
 function isJapaneseBrandLine(value: string) {
   const compact = value.normalize("NFKC").replace(/\s+/g, "");
   return /[ぁ-ゖァ-ヶ一-龯々〆ヵヶ]/.test(compact) &&
     !isReadableBranchLine(compact) &&
-    !genericProductName.test(compact) &&
+    !isGenericProductLabel(compact) &&
     !nonShopNameLine.test(compact) &&
     !/(?:です|ます|ました|ません|ください|ませ)$/.test(compact);
 }
