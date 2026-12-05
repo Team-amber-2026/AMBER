@@ -37,6 +37,7 @@ const bareAmountLine = /^(?:[¥￥Y\\]\s*)?\d{1,3}(?:[,.]\s?\d{3})*(?:[,.]?\d+)?
 const nonShopNameLine = /(?:単行本|領収書|領収証|レシート|商品名|品名|品目|明細|小計|税額|お預り|おつり|登録番号|適格請求書|[TＴ]\d{13}|ありがとう\s*ござい(?:ます|ました)?|(?:予め\s*)?ご了承ください(?:ませ)?|くださいませ|お電話|お問い合わせ|営業日|営業時間|午前|午後|させて頂いて|させていただいて|頂いております|いただいております)/;
 const shopGreetingLine = /^(?:いらっしゃいませ|ようこそ|またのお越し)/;
 const latinBrandPrefix = /^[A-Za-z0-9][A-Za-z0-9&.'’ -]*/;
+const commonProductName = /^(?:牛乳|豆乳|食パン|卵|たまご|ヨーグルト|チーズ|バナナ|おにぎり|弁当|お茶|水)$/;
 // Keep enough pixels for small receipt characters. The previous 2200px limit
 // could reduce a typical 3024x4032 phone photo to roughly 1650x2200.
 const maxReceiptImageSide = 3200;
@@ -711,7 +712,13 @@ function parseReceiptProductPrice(text: string) {
 function extractReceiptProductRows(lines: string[]) {
   const normalizedLines = lines.map((line) => line.normalize("NFKC").trim());
   const prices = normalizedLines.map(parseReceiptProductPrice);
-  const rows: Array<{ name: string; amount: number; text: string; hasPriceEvidence: boolean }> = [];
+  const rows: Array<{
+    lineIndex: number;
+    name: string;
+    amount: number;
+    text: string;
+    hasPriceEvidence: boolean;
+  }> = [];
 
   for (const [index, line] of normalizedLines.entries()) {
     const inlinePrice = prices[index];
@@ -726,6 +733,7 @@ function extractReceiptProductRows(lines: string[]) {
       const normalizedName = name.replace(/\s+/g, "").toLowerCase();
       const text = lines[index].trim();
       rows.push({
+        lineIndex: index,
         name: normalizedName,
         amount: price.amount,
         text: inlinePrice ? text : `${text}\n${lines[index + 1].trim()}`,
@@ -993,11 +1001,9 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
     }
   }
   const baselineHeight = median([...uniqueLineHeights.values()]);
-  // A bare trailing number can be part of a brand in any writing system.
-  const pricedProductLines = new Set(
+  const productRowsByLine = new Map(
     extractReceiptProductRows(lines.map(({ text }) => text))
-      .filter((row) => row.hasPriceEvidence || hasUnmarkedShopPrice(row.name, row.text))
-      .map((row) => row.text.split("\n", 1)[0]),
+      .map((row) => [row.lineIndex, row]),
   );
 
   const candidates = lines.flatMap((line, index) => {
@@ -1012,9 +1018,6 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
     if (nonShopNameLine.test(compactText) || shopGreetingLine.test(compactText)) {
       return [];
     }
-    if (pricedProductLines.has(line.text.trim()) && !isReadableBranchLine(compactText)) {
-      return [];
-    }
     if (/(?:TEL|〒|領収書|領収証|レシート|商品名|品名|品目|明細|小計|税額|お預り|おつり|営業時間|ありがとうございました|お買い上げ|登録番号|適格請求書|担当|レジ|ポイント|クーポン|\d{2,4}[-ー]\d{2,4}|[都道府県市区町丁目番地])/i.test(compactText)) {
       return [];
     }
@@ -1026,6 +1029,14 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
     const hasDistinctiveSize =
       line.height !== undefined &&
       line.height >= Math.max(baselineHeight * 1.3, 18);
+    const productRow = productRowsByLine.get(index);
+    if (productRow && !isReadableBranchLine(compactText)) {
+      // For shop extraction, a bare price is ambiguous when the line also looks like a brand.
+      if (productRow.hasPriceEvidence ||
+          !hasNumberedBrandEvidence(text, productRow.name, hasDistinctiveSize)) {
+        return [];
+      }
+    }
     // Store names printed in the same size as item names are often returned
     // with a lower confidence. Do not discard them just because they have no
     // large font or the character "店". Position is handled in the score.
@@ -1072,10 +1083,7 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
     : [];
   const branchHasBrand = branchCandidate && (
     hasInlineShopBrand(branchCandidate.text) ||
-    brandCandidates.some((candidate) => shopNameIncludesBrand(branchCandidate.text, candidate.text)) ||
-    // If the space might be a name boundary, prefer a clearly stronger complete reading.
-    (hasSpacedBranchPart(branchCandidate.text) && brandCandidates.length > 0 &&
-      brandCandidates.every((candidate) => branchCandidate.confidence - candidate.confidence >= 20))
+    brandCandidates.some((candidate) => shopNameIncludesBrand(branchCandidate.text, candidate.text))
   );
   if (branchHasBrand) {
     return {
@@ -1129,21 +1137,15 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
   };
 }
 
-function hasUnmarkedShopPrice(name: string, text: string) {
-  // Use product wording or a price-column gap. Digits alone are ambiguous in a shop name.
-  return /^(?:牛乳|豆乳|食パン|卵|たまご|ヨーグルト|チーズ|バナナ|おにぎり|弁当|お茶|水)$/.test(name) ||
-    (!/(?:スーパー|マート|コンビニ|ストア|商店)/.test(name) &&
-      /(?:\t| {2,})(?:\d{3,}|\d{1,3}(?:[,.]\d{3})+)$/.test(text.normalize("NFKC")));
+function hasNumberedBrandEvidence(text: string, name: string, hasDistinctiveSize: boolean) {
+  return isLatinBrandLine(text) ||
+    (isJapaneseBrandLine(text) && !commonProductName.test(name) &&
+      (hasDistinctiveSize || /(?:スーパー|マート|コンビニ|ストア|商店|薬局|マーケット)$/.test(name)));
 }
 
 function isReadableBranchLine(value: string) {
   return /[ぁ-ゖァ-ヶ一-龯々〆ヵヶ]/.test(value) &&
     /(?:店|商店|ストア|マーケット|薬局|銀行)$/.test(value);
-}
-
-function hasSpacedBranchPart(value: string) {
-  const separator = value.indexOf(" ");
-  return separator >= 2 && isReadableBranchLine(value.slice(separator + 1));
 }
 
 function hasInlineShopBrand(value: string) {
@@ -1171,6 +1173,7 @@ function isJapaneseBrandLine(value: string) {
   const compact = value.replace(/\s+/g, "");
   return /[ぁ-ゖァ-ヶ一-龯々〆ヵヶ]/.test(compact) &&
     /^[A-Za-z0-9ぁ-ゖァ-ヶ一-龯々〆ヵヶー・&.'’-]+$/.test(compact) &&
+    !commonProductName.test(compact) &&
     !/(?:です|ます|ました|ません|ください|ませ)$/.test(compact) &&
     !isReadableBranchLine(compact);
 }
