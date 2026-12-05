@@ -36,6 +36,7 @@ const plainAmountPattern = /(?<![0-9A-Za-z])([0-9]{1,3}(?:[,.]\s?[0-9]{3})+|[0-9
 const nonTotalAmountLine = /(?:現\s*金|お\s*預|預\s*り|釣|お\s*つ\s*り|消費\s*税|税\s*額|割引\s*前|小\s*計|前\s*合\s*計|税\s*抜(?:き)?|ポイント|マイル|残\s*高|獲\s*得|利用|使用|還\s*元|加\s*算)/;
 const bareAmountLine = /^(?:[¥￥Y\\]\s*)?\d{1,3}(?:[,.]\s?\d{3})*(?:[,.]?\d+)?\s*(?:円)?(?:[※\-ー—~～])?$/;
 const nonShopNameLine = /(?:単行本|領収書|領収証|レシート|商品名|品名|品目|明細|小計|税額|お預り|おつり|登録番号|適格請求書|[TＴ]\d{13}|ありがとう\s*ござい(?:ます|ました)?|(?:予め\s*)?ご了承ください(?:ませ)?|くださいませ|お電話|お問い合わせ|営業日|営業時間|午前|午後|させて頂いて|させていただいて|頂いております|いただいております)/;
+const shopGreetingLine = /^(?:いらっしゃいませ|ようこそ|またのお越し)/;
 const latinBrandPrefix = /^[A-Za-z0-9][A-Za-z0-9&.'’ -]*/;
 // Keep enough pixels for small receipt characters. The previous 2200px limit
 // could reduce a typical 3024x4032 phone photo to roughly 1650x2200.
@@ -732,14 +733,25 @@ function parseReceiptProductPrice(text: string) {
   const name = `${prefix.trim()} ${nameSuffix}`.trim();
   const amount = Number(digits.replace(/[\s,.]/g, ""));
   return Number.isSafeInteger(amount) && amount > 0
-    ? { name, amount, hasPriceEvidence: Boolean(markedPrice || yen) }
+    ? {
+      name,
+      amount,
+      hasPriceEvidence: Boolean(markedPrice || yen),
+      hasCurrency: Boolean(markedPrice || yen),
+    }
     : null;
 }
 
 function extractReceiptProductRows(lines: string[]) {
   const normalizedLines = lines.map((line) => line.normalize("NFKC").trim());
   const prices = normalizedLines.map(parseReceiptProductPrice);
-  const rows: Array<{ name: string; amount: number; text: string; hasPriceEvidence: boolean }> = [];
+  const rows: Array<{
+    lineIndex: number;
+    name: string;
+    amount: number;
+    text: string;
+    hasPriceEvidence: boolean;
+  }> = [];
 
   for (const [index, line] of normalizedLines.entries()) {
     const inlinePrice = prices[index];
@@ -754,6 +766,7 @@ function extractReceiptProductRows(lines: string[]) {
       const normalizedName = name.replace(/\s+/g, "").toLowerCase();
       const text = lines[index].trim();
       rows.push({
+        lineIndex: index,
         name: normalizedName,
         amount: price.amount,
         text: inlinePrice ? text : `${text}\n${lines[index + 1].trim()}`,
@@ -842,10 +855,10 @@ export type OCRLine = {
   text: string;
   confidence: number;
   top?: number;
+  estimatedTop?: boolean;
   height?: number;
   left?: number;
   right?: number;
-  estimatedTop?: boolean;
 };
 
 function extractLines(
@@ -856,22 +869,27 @@ function extractLines(
   regionHeight = pageHeight,
   pageWidth = pageHeight,
 ): OCRLine[] {
-  const detectedLines =
-    data.blocks?.flatMap((block) =>
-      block.paragraphs.flatMap((paragraph) =>
-        paragraph.lines.map((line) => ({
-          text: line.text.trim(),
-          confidence: line.confidence,
-          top: (yOffset + line.bbox.y0) / pageHeight,
-          height: line.bbox.y1 - line.bbox.y0,
-          left: line.bbox.x0 / pageWidth,
-          right: line.bbox.x1 / pageWidth,
-        })),
-      ),
-    ) ?? [];
+  const detectedLines = (data.blocks ?? [])
+    .flatMap((block) => block.paragraphs.flatMap((paragraph) => paragraph.lines))
+    .filter((line) => line.text.trim());
+  const estimateTop = (index: number, lineCount: number) =>
+    (yOffset + (index / lineCount) * regionHeight) / pageHeight;
 
   if (detectedLines.length > 0) {
-    return detectedLines.filter((line) => line.text.length > 0);
+    return detectedLines.map(({ text, confidence, bbox }, index) => {
+      const hasVerticalPosition = bbox && Number.isFinite(bbox.y0);
+      return {
+        text: text.trim(),
+        confidence,
+        top: hasVerticalPosition
+          ? (yOffset + bbox.y0) / pageHeight
+          : estimateTop(index, detectedLines.length),
+        estimatedTop: !hasVerticalPosition,
+        height: hasVerticalPosition && Number.isFinite(bbox.y1) ? bbox.y1 - bbox.y0 : undefined,
+        left: bbox && Number.isFinite(bbox.x0) ? bbox.x0 / pageWidth : undefined,
+        right: bbox && Number.isFinite(bbox.x1) ? bbox.x1 / pageWidth : undefined,
+      };
+    });
   }
 
   const rawLines = rawText
@@ -881,7 +899,7 @@ function extractLines(
   return rawLines.map((line, index) => ({
     text: line,
     confidence: data.confidence,
-    top: (yOffset + (index / Math.max(rawLines.length, 1)) * regionHeight) / pageHeight,
+    top: estimateTop(index, rawLines.length),
     estimatedTop: true,
   }));
 }
@@ -918,12 +936,12 @@ function canPairShopLines(brand: ShopLine, branch: ShopLine) {
   if (aligned === false) {
     return false;
   }
+  const adjacent = brand.index + 1 === branch.index;
+  // Estimated positions give only line order. Use the preceding line when either axis is missing.
   if (brand.estimatedTop || branch.estimatedTop) {
-    return brand.index + 1 === branch.index;
+    return adjacent;
   }
-  return brand.top < branch.top &&
-    branch.top - brand.top <= 0.12 &&
-    (aligned ?? brand.index + 1 === branch.index);
+  return brand.top < branch.top && branch.top - brand.top <= 0.12 && (aligned ?? adjacent);
 }
 
 export function extractShopName(lines: OCRLine[]) {
@@ -1019,6 +1037,10 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
     }
   }
   const baselineHeight = median([...uniqueLineHeights.values()]);
+  const productRowsByLine = new Map(
+    extractReceiptProductRows(lines.map(({ text }) => text))
+      .map((row) => [row.lineIndex, row]),
+  );
 
   const pricedProductLines = new Set(
     extractReceiptProductRows(lines.map(({ text }) => text))
@@ -1030,10 +1052,12 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
     const text = cleanShopName(line.text);
     const compactText = text.replace(/\s+/g, "");
     const top = line.top ?? index / Math.max(lines.length, 1);
-    if (!text || top > shopHeaderHeightRatio || datePattern.test(text) || totalKeywords.test(text)) {
+    const estimatedTop = line.estimatedTop ?? (line.top === undefined);
+    const inHeader = top <= shopHeaderHeightRatio || (estimatedTop && index < 2);
+    if (!text || !inHeader || datePattern.test(text) || totalKeywords.test(text)) {
       return [];
     }
-    if (nonShopNameLine.test(compactText)) {
+    if (nonShopNameLine.test(compactText) || shopGreetingLine.test(compactText)) {
       return [];
     }
     const normalizedLineText = line.text.normalize("NFKC").replace(/\s+/g, " ").trim();
@@ -1051,6 +1075,14 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
     const hasDistinctiveSize =
       line.height !== undefined &&
       line.height >= Math.max(baselineHeight * 1.3, 18);
+    const productRow = productRowsByLine.get(index);
+    if (productRow && !isReadableBranchLine(compactText)) {
+      // For shop extraction, a bare price is ambiguous when the line also looks like a brand.
+      if (productRow.hasPriceEvidence ||
+          !hasNumberedBrandEvidence(text, productRow.name, hasDistinctiveSize)) {
+        return [];
+      }
+    }
     // Store names printed in the same size as item names are often returned
     // with a lower confidence. Do not discard them just because they have no
     // large font or the character "店". Position is handled in the score.
@@ -1120,6 +1152,27 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
     };
   }
 
+  const inlineJapaneseParts = branchCandidate
+    ? getJapaneseInlineShopParts(branchCandidate.text)
+    : undefined;
+  if (
+    branchCandidate &&
+    inlineJapaneseParts &&
+    (!brandCandidate ||
+      normalizeReceiptFieldValue(brandCandidate.text) === normalizeReceiptFieldValue(inlineJapaneseParts.brand))
+  ) {
+    return {
+      value: `${inlineJapaneseParts.brand} ${inlineJapaneseParts.branch}`.slice(0, 255),
+      confidence: branchCandidate.confidence,
+      shopNameConfidence: {
+        brand: brandCandidate?.confidence ?? branchCandidate.confidence,
+        branch: branchCandidate.confidence,
+      },
+      shopNameParts: inlineJapaneseParts,
+      shopNameHasBrand: true,
+    };
+  }
+
   if (
     brandCandidate &&
     branchCandidate &&
@@ -1137,22 +1190,6 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
         branch: branchCandidate.confidence,
       },
       shopNameParts: { brand: brandCandidate.text, branch: branchCandidate.text },
-      shopNameHasBrand: true,
-    };
-  }
-
-  const inlineJapaneseParts = branchCandidate
-    ? getJapaneseInlineShopParts(branchCandidate.text)
-    : undefined;
-  if (branchCandidate && inlineJapaneseParts) {
-    return {
-      value: `${inlineJapaneseParts.brand} ${inlineJapaneseParts.branch}`.slice(0, 255),
-      confidence: branchCandidate.confidence,
-      shopNameConfidence: {
-        brand: branchCandidate.confidence,
-        branch: branchCandidate.confidence,
-      },
-      shopNameParts: inlineJapaneseParts,
       shopNameHasBrand: true,
     };
   }
@@ -1180,6 +1217,12 @@ export function extractShopNameCandidate(lines: OCRLine[]): FieldCandidate<strin
       ? Math.min(65, selected.confidence)
       : selected.confidence,
   };
+}
+
+function hasNumberedBrandEvidence(text: string, name: string, hasDistinctiveSize: boolean) {
+  return isLatinBrandLine(text) ||
+    (isJapaneseBrandLine(text) && !isLikelyProductName(name) &&
+      (hasDistinctiveSize || /(?:スーパー|マート|コンビニ|ストア|商店|薬局|マーケット)$/.test(name)));
 }
 
 function isReadableBranchLine(value: string) {
@@ -1322,14 +1365,16 @@ function selectShopRepresentation(votes: ReceiptFieldVote<string>[]): FieldCandi
   const value = brand && branchValue
     ? `${brand} ${branchValue}`.slice(0, 255)
     : bestSpelling.value;
-  const branchConfidence = branch?.shopNameConfidence?.branch ?? branch?.confidence;
-  const confidence = branch && branchConfidence !== undefined
+  const branchConfidence = branch?.shopNameConfidence?.branch ?? branch?.confidence ??
+    bestSpelling.shopNameConfidence?.branch;
+  const confidence = branchConfidence !== undefined
     ? Math.round((selected.confidence + branchConfidence) / 2)
     : selected.confidence;
   const compactBestSpelling = bestSpelling.value.normalize("NFKC").replace(/\s+/g, "");
   const branchOnly = !brand &&
     !bestSpelling.shopNameConfidence &&
-    isReadableBranchLine(compactBestSpelling);
+    isReadableBranchLine(compactBestSpelling) &&
+    !bestSpelling.shopNameHasBrand;
   return {
     value,
     confidence: branchOnly ? Math.min(65, confidence) : confidence,
