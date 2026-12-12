@@ -90,8 +90,8 @@ const receiptOcrPasses = [
   "original", "enhanced", "binary", "header", "invertedHeader", "focusedBody", "focusedTotal",
 ] as const;
 
-type TotalEvidence = "sameLineLabel" | "adjacentLineLabel" | "taxBase" | "repeatedAmount";
-type TotalExtraction = TotalEvidence | "taxBaseBlockedByProductRows" | "noEligibleAmount";
+type TotalEvidence = "sameLineLabel" | "adjacentLineLabel" | "splitLineLabel" | "subtotalPlusTax" | "taxBase" | "repeatedAmount";
+type TotalExtraction = TotalEvidence | "taxBaseInsufficientEvidence" | "multipleTaxRates" | "noEligibleAmount";
 
 export type ReceiptTotalDiagnostic = {
   elapsedMs: number;
@@ -1656,9 +1656,9 @@ export function extractTotalCandidate(
   onEvidence?: (reason: TotalExtraction, rejectedAmounts?: number[]) => void,
 ): FieldCandidate<number> {
   const normalizedLines = rawText.split(/\r?\n/).map((line) => line.normalize("NFKC"));
-  const labeledTotal = extractLabeledTotals(normalizedLines).at(-1);
+  const labeledTotal = selectLabeledTotal(normalizedLines);
   if (labeledTotal) {
-    onEvidence?.(labeledTotal.labelIndex === labeledTotal.amountIndex ? "sameLineLabel" : "adjacentLineLabel");
+    onEvidence?.(labeledTotal.evidence);
     const confidences = extractLabeledTotals(lines.map((line) => line.text.normalize("NFKC")))
       .filter((total) => total.value === labeledTotal.value)
       .map(({ labelIndex, amountIndex }) =>
@@ -1667,7 +1667,7 @@ export function extractTotalCandidate(
     return {
       value: labeledTotal.value,
       confidence: confidences.length > 0 ? Math.max(...confidences) : fallbackConfidence,
-      evidence: "labeledTotal",
+      evidence: isWeakAdjacentTotal(labeledTotal, normalizedLines) ? "inferredTotal" : "labeledTotal",
     };
   }
 
@@ -1690,11 +1690,20 @@ export function extractTotalCandidate(
 
 export function extractTotalAmount(rawText: string) {
   const lines = rawText.split(/\r?\n/).map((line) => line.normalize("NFKC"));
-  return extractLabeledTotals(lines).at(-1)?.value ?? extractInferredTotalAmount(lines);
+  return selectLabeledTotal(lines)?.value ?? extractInferredTotalAmount(lines);
+}
+
+function isWeakAdjacentTotal(total: { evidence: TotalEvidence; amountIndex: number }, lines: string[]) {
+  return total.evidence === "adjacentLineLabel" && !/[¥\\]|^Y\d|円/.test(lines[total.amountIndex].trim());
+}
+
+function selectLabeledTotal(lines: string[]) {
+  const totals = extractLabeledTotals(lines);
+  return totals.filter((total) => !isWeakAdjacentTotal(total, lines)).at(-1) ?? totals.at(-1);
 }
 
 function extractLabeledTotals(lines: string[]) {
-  const totals: Array<{ value: number; labelIndex: number; amountIndex: number }> = [];
+  const totals: Array<{ value: number; labelIndex: number; amountIndex: number; evidence: TotalEvidence }> = [];
 
   for (const [index, line] of lines.entries()) {
     const keywordMatch = totalKeywords.exec(line);
@@ -1706,44 +1715,152 @@ function extractLabeledTotals(lines: string[]) {
       continue;
     }
 
-    const afterKeyword = line.slice(keywordMatch.index + keywordMatch[0].length);
+    const afterKeyword = line.slice(keywordMatch.index + keywordMatch[0].length)
+      .split(/(?:お\s*預|預\s*り|お\s*釣|お\s*つ\s*り|現\s*金|小\s*計|内\s*消\s*費\s*税|内\s*税)/)[0];
     const sameLineAmount = extractPrioritizedTotalAmount(afterKeyword);
-    if (sameLineAmount !== null) {
-      totals.push({ value: sameLineAmount, labelIndex: index, amountIndex: index });
+    const nextIndex = nextNonblankTotalLine(lines, index);
+    const nextLine = lines[nextIndex]?.trim() ?? "";
+    const nextLineAmount = bareAmountLine.test(nextLine) && !/^\d{1,2}$/.test(nextLine)
+      ? extractPrioritizedTotalAmount(nextLine)
+      : null;
+    const head = (sameLineAmount !== null ? afterKeyword : nextLine).trim();
+    const headMatch = /^[¥\\Y]\s*([1-9]\d{0,2})$/.exec(head);
+    const tailIndex = sameLineAmount !== null ? nextIndex : nextNonblankTotalLine(lines, nextIndex);
+    const tail = lines[tailIndex]?.trim() ?? "";
+    if (headMatch && /^\d{3}$/.test(tail)) {
+      totals.push({
+        value: Number(headMatch[1] + tail),
+        labelIndex: index, amountIndex: tailIndex, evidence: "splitLineLabel",
+      });
       continue;
     }
 
-    const nextLine = lines[index + 1];
-    if (nextLine !== undefined && !isNonMonetaryTotalLine(nextLine) && bareAmountLine.test(nextLine.trim())) {
-      const nextLineAmount = extractPrioritizedTotalAmount(nextLine);
-      if (nextLineAmount !== null) {
-        totals.push({ value: nextLineAmount, labelIndex: index, amountIndex: index + 1 });
-      }
+    const value = sameLineAmount ?? nextLineAmount;
+    const corroborated = totalFromAdjacentSubtotalAndTax(lines, index);
+    // A truncated prefix of a verified total is common when an OCR column splits.
+    if (corroborated !== null && (value === null ||
+      (value !== corroborated && String(corroborated).startsWith(String(value))))) {
+      totals.push({ value: corroborated, labelIndex: index, amountIndex: index, evidence: "subtotalPlusTax" });
+    } else if (value !== null) {
+      const sameLine = sameLineAmount !== null;
+      totals.push({
+        value, labelIndex: index, amountIndex: sameLine ? index : nextIndex,
+        evidence: sameLine ? "sameLineLabel" : "adjacentLineLabel",
+      });
     }
   }
 
   return totals;
 }
 
+function nextNonblankTotalLine(lines: string[], index: number) {
+  let next = index + 1;
+  while (next < index + 3 && lines[next]?.trim() === "") next += 1;
+  return next;
+}
+
+function totalFromAdjacentSubtotalAndTax(lines: string[], labelIndex: number) {
+  // Require a contiguous summary at the end of the item list, with no
+  // intervening discount, payment or included-tax breakdown.
+  const summary = lines.slice(Math.max(0, labelIndex - 7), labelIndex).join("\n");
+  const amount = "(?:[¥\\\\]\\s*)?(\\d{1,3}(?:,\\s*\\d{3})+|\\d+)(?:\\s*円)?";
+  const pattern = new RegExp(
+    "小\\s*計(?:[ \\t]+\\d+\\s*(?:点|個|品|数))?\\s*(?:\\d+\\s*(?:点|個|品|数)\\s*)?" +
+    amount + "\\s*(?:外\\s*)?消\\s*費\\s*税\\s*" + amount + "\\s*$",
+  );
+  const match = pattern.exec(summary);
+  if (!match) return null;
+  const [subtotal, tax] = match.slice(1).map((value) => Number(value.replace(/[,\s]/g, "")));
+  return tax > 0 && tax <= subtotal * 0.1 && Number.isSafeInteger(subtotal + tax)
+    ? subtotal + tax : null;
+}
+
+const taxBaseLabel = /^\s*\(?\s*(\d{1,2})\s*%\s*(?:対\s*象|対|TH|T\s*H)/i;
+const includedTaxLabel = /(?:内\s*消\s*費\s*税|内\s*税)/;
+const externalTaxLabel = /(?:外\s*(?:税|\d+\s*%)|税\s*抜)/;
+
+function readBreakdownAmount(line: string) {
+  const value = line.trim().replace(/\)$/, "").trim();
+  return bareAmountLine.test(value) ? extractPrioritizedTotalAmount(value) : null;
+}
+
+function totalConfirmedByTaxBreakdown(lines: string[]) {
+  const totals = new Set<number>();
+  for (const [index, line] of lines.entries()) {
+    // Some OCR layouts split both parenthesized breakdown labels from their
+    // amounts. Require a matching rate, tax label and printed gross above.
+    const base = /^\s*\(\s*(8|10)\s*%[^\d]*.*$/.exec(line);
+    if (!base || /税|税込/.test(line) || extractCurrencyAmounts(line).length) continue;
+    const taxLabel = lines[index + 2]?.match(/^\s*\(\s*(8|10)\s*%.*税/);
+    if (!taxLabel || taxLabel[1] !== base[1] || extractCurrencyAmounts(lines[index + 2]).length) continue;
+    const baseLine = lines[index + 1] ?? "";
+    const taxLine = lines[index + 3] ?? "";
+    if (!/\)\s*$/.test(baseLine) || !/\)\s*$/.test(taxLine)) continue;
+    const subtotal = readBreakdownAmount(baseLine);
+    const tax = readBreakdownAmount(taxLine);
+    if (subtotal === null || tax === null || Math.abs(subtotal * Number(base[1]) / 100 - tax) >= 1) continue;
+    const gross = subtotal + tax;
+    if (Number.isSafeInteger(gross) && readBreakdownAmount(lines[index - 1] ?? "") === gross) totals.add(gross);
+  }
+  return totals.size === 1 ? [...totals][0] : null;
+}
+
 function extractInferredTotalAmount(lines: string[], onEvidence?: (reason: TotalExtraction, rejectedAmounts?: number[]) => void) {
-  const hasProductRows = extractReceiptProductRows(lines).length > 0;
-  for (const line of lines) {
-    if (/(?:%|％)\s*(?:対象|対|TH|T\s*H)/i.test(line)) {
-      if (hasProductRows) {
-        onEvidence?.("taxBaseBlockedByProductRows", extractCurrencyAmounts(line));
-        return null;
-      }
-      const amounts = extractCurrencyAmounts(line);
-      if (amounts.length > 0) {
-        onEvidence?.("taxBase");
-        return Math.max(...amounts);
-      }
+  const rows = lines.filter((line) => line.trim());
+  const taxBases = rows.flatMap((line, index) => {
+    const match = taxBaseLabel.exec(line);
+    if (!match) return [];
+    return [{
+      rate: Number(match[1]),
+      amount: extractPrioritizedTotalAmount(line.slice(match[0].length)) ??
+        readBreakdownAmount(rows[index + 1] ?? ""),
+      index,
+    }];
+  });
+  const hasMultipleRates = new Set(taxBases.map(({ rate }) => rate)).size > 1;
+  const taxAmounts = [...new Set(taxBases.flatMap(({ amount }) => amount === null ? [] : [amount]))];
+  const breakdownTotal = !hasMultipleRates ? totalConfirmedByTaxBreakdown(rows) : null;
+  if (breakdownTotal !== null) {
+    onEvidence?.("subtotalPlusTax");
+    return breakdownTotal;
+  }
+  const repeated = extractRepeatedCurrencyAmount(rows, new Set(taxAmounts));
+  if (repeated !== null) {
+    onEvidence?.("repeatedAmount");
+    return repeated;
+  }
+
+  if (!hasMultipleRates && taxAmounts.length === 1 && !lines.some((line) => externalTaxLabel.test(line))) {
+    const [amount] = taxAmounts;
+    const hasIncludedTax = taxBases.some(({ index }) =>
+      rows.slice(index, index + 4).some((line) => includedTaxLabel.test(line)));
+    const products = extractReceiptProductRows(rows.slice(0, taxBases[0].index))
+      .filter((row) => row.hasPriceEvidence && !/^[A-Za-z\d\s]+$/.test(row.name));
+    const itemSumMatches = products.length >= 2 &&
+      !lines.some((line) => /値\s*引|割\s*引|クーポン/.test(line)) &&
+      products.reduce((sum, row) => sum + row.amount, 0) === amount;
+    const markedReducedRatePrices = rows.slice(Math.max(0, taxBases[0].index - 8), taxBases[0].index)
+      .filter((line) => /軽\s*$/.test(line))
+      .flatMap((line) => extractCurrencyAmounts(line));
+    const expectedIncludedTax = amount * 8 / 108;
+    const corroboratedReducedRate = taxBases[0].rate === 8 &&
+      markedReducedRatePrices.length >= 2 &&
+      !lines.some((line) => /値\s*引|割\s*引|クーポン/.test(line)) &&
+      markedReducedRatePrices.reduce((sum, price) => sum + price, 0) === amount &&
+      rows.slice(taxBases[0].index + 1, taxBases[0].index + 4).some((line) => {
+        const tax = readBreakdownAmount(line);
+        return tax !== null && Math.abs(tax - expectedIncludedTax) < 1;
+      });
+    if (corroboratedReducedRate ||
+      (hasIncludedTax && (itemSumMatches || extractReceiptProductRows(lines).length === 0))) {
+      onEvidence?.("taxBase");
+      return amount;
     }
   }
 
-  const repeated = extractRepeatedCurrencyAmount(lines);
-  onEvidence?.(repeated === null ? "noEligibleAmount" : "repeatedAmount");
-  return repeated;
+  onEvidence?.(hasMultipleRates ? "multipleTaxRates" :
+    taxBases.length > 0 ? "taxBaseInsufficientEvidence" : "noEligibleAmount", taxAmounts);
+  return null;
 }
 
 export function toClientOCRResult(result: ReceiptOCRResult): ClientOCRResult {
@@ -1796,12 +1913,6 @@ function hasNonMonetaryAggregateSuffix(value: string, keywordIndex: number, keyw
   }
 
   return !uniqueAmountMatches.some((match) => match.index > firstAmount.index);
-}
-
-function isNonMonetaryTotalLine(value: string) {
-  const normalized = value.normalize("NFKC");
-  return /(?:ポイント|マイル|残\s*高|獲\s*得|加\s*算|利用|使用|還\s*元)/i.test(normalized)
-    && /(?:合\s*計|計|総\s*額|金\s*額)/i.test(normalized);
 }
 
 function cleanShopName(value: string) {
@@ -1857,7 +1968,8 @@ function extractPrioritizedTotalAmount(value: string) {
     ),
   );
   return (
-    directlyAfterKeyword?.amount ??
+    (directlyAfterKeyword && (directlyAfterKeyword.hasCurrency ||
+      !candidates.some((candidate) => candidate.hasCurrency)) ? directlyAfterKeyword.amount : undefined) ??
     candidates.find((candidate) => candidate.hasCurrency)?.amount ??
     candidates[0]?.amount ??
     null
@@ -1895,33 +2007,29 @@ function hasInvalidAmountSuffix(value: string) {
   );
 }
 
-function extractRepeatedCurrencyAmount(lines: string[]) {
+function extractRepeatedCurrencyAmount(lines: string[], breakdownAmounts: Set<number>) {
   const counts = new Map<number, number>();
-
-  for (const line of lines) {
-    if (nonTotalAmountLine.test(line)) {
+  for (const [index, line] of lines.entries()) {
+    const trimmed = line.trim();
+    const previous = lines[index - 1] ?? "";
+    if (nonTotalAmountLine.test(line) || taxBaseLabel.test(line) || /^\s*外\s*$/.test(previous) ||
+      totalKeywords.test(line) || /^\(|\)$/.test(trimmed) ||
+      /^[\s(]*(?:小\s*計|(?:内\s*)?消\s*費\s*税|お\s*預\s*り|お\s*釣\s*り)\s*$/.test(previous)) {
+      for (const amount of extractCurrencyAmounts(line)) breakdownAmounts.add(amount);
+      if (bareAmountLine.test(trimmed)) {
+        const amount = extractPrioritizedTotalAmount(trimmed);
+        if (amount !== null) breakdownAmounts.add(amount);
+      }
       continue;
     }
-    if (totalKeywords.test(line)) {
-      continue;
-    }
-    const parsedProduct = parseReceiptProductPrice(line);
-    if (parsedProduct?.name) {
-      // Repeated product prices are not evidence of the final total.
-      continue;
-    }
+    if (parseReceiptProductPrice(line)?.name) continue;
     for (const amount of new Set(extractCurrencyAmounts(line))) {
       counts.set(amount, (counts.get(amount) ?? 0) + 1);
     }
   }
-
-  const repeated = [...counts.entries()]
-    .filter(([, count]) => count >= 2)
-    .sort(([amountA, countA], [amountB, countB]) =>
-      countB - countA || amountB - amountA,
-    );
-
-  return repeated[0]?.[0] ?? null;
+  const eligible = [...counts].filter(([amount, count]) => count >= 2 && !breakdownAmounts.has(amount));
+  // Multiple unexplained repeated amounts are ambiguous.
+  return eligible.length === 1 ? eligible[0][0] : null;
 }
 
 export function calculateReceiptImageSize(width: number, height: number) {
