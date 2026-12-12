@@ -86,14 +86,41 @@ function getWorker() {
   return workerPromise;
 }
 
+const receiptOcrPasses = [
+  "original", "enhanced", "binary", "header", "invertedHeader", "focusedBody", "focusedTotal",
+] as const;
+
+type TotalEvidence = "sameLineLabel" | "adjacentLineLabel" | "taxBase" | "repeatedAmount";
+type TotalExtraction = TotalEvidence | "taxBaseBlockedByProductRows" | "noEligibleAmount";
+
+export type ReceiptTotalDiagnostic = {
+  elapsedMs: number;
+  passes: Array<{
+    pass: typeof receiptOcrPasses[number];
+    recognitionMs: number;
+    status: "completed" | "failed";
+    amount: number | null;
+    confidence: number | null;
+    evidence: TotalExtraction | null;
+    rejectedTaxBaseAmounts: number[];
+    votes: number | null;
+    score: number | null;
+    decision: "selected" | "lowerScore" | "lostTie" | "inferredExcludedByLabel" | "noCandidate" | "notUsedForTotal" | "recognitionFailed";
+  }>;
+  rerunReasons: Array<"noLabel" | "lowConfidence" | "disagreement">;
+  selected: { amount: number | null; confidence: number };
+};
+
 export function runReceiptOcr(
   image: File,
   onProgress?: ProgressListener,
   signal?: AbortSignal,
   crop?: ReceiptImageCrop,
+  onTotalDiagnostic?: (diagnostic: ReceiptTotalDiagnostic) => void,
 ): Promise<ReceiptOCRResult> {
   return enqueueOcr(
-    () => runReceiptOcrExclusive(image, onProgress, signal, crop),
+    () => runReceiptOcrExclusive(image, onProgress, signal, crop,
+      import.meta.env.DEV ? onTotalDiagnostic : undefined),
     signal,
   );
 }
@@ -103,7 +130,39 @@ async function runReceiptOcrExclusive(
   onProgress?: ProgressListener,
   signal?: AbortSignal,
   crop?: ReceiptImageCrop,
+  onTotalDiagnostic?: (diagnostic: ReceiptTotalDiagnostic) => void,
 ): Promise<ReceiptOCRResult> {
+  const startedAt = onTotalDiagnostic ? performance.now() : 0;
+  const timings = new Map<number, { recognitionMs: number; status: "completed" | "failed" }>();
+  const details = new Map<number, { candidate: FieldCandidate<number>; evidence: TotalExtraction; rejectedTaxBaseAmounts: number[] }>();
+
+  function recognize(ocrWorker: Worker, ...args: Parameters<Worker["recognize"]>) {
+    if (!onTotalDiagnostic) return ocrWorker.recognize(...args);
+    const pass = recognitionPass;
+    const started = performance.now();
+    return ocrWorker.recognize(...args).then(
+      (result) => {
+        timings.set(pass, { recognitionMs: performance.now() - started, status: "completed" });
+        return result;
+      },
+      (error: unknown) => {
+        timings.set(pass, { recognitionMs: performance.now() - started, status: "failed" });
+        throw error;
+      },
+    );
+  }
+
+  function totalFromPass(pass: number, ...args: [string, OCRLine[], number]) {
+    let evidence: TotalExtraction = "noEligibleAmount";
+    let rejectedTaxBaseAmounts: number[] = [];
+    const candidate = extractTotalCandidate(...args, onTotalDiagnostic ? (reason, amounts) => {
+      evidence = reason;
+      rejectedTaxBaseAmounts = amounts ?? [];
+    } : undefined);
+    if (onTotalDiagnostic) details.set(pass, { candidate, evidence, rejectedTaxBaseAmounts });
+    return candidate;
+  }
+
   progressListener = onProgress ?? null;
   let preparedImage: HTMLCanvasElement | null = null;
   let binaryImage: HTMLCanvasElement | null = null;
@@ -136,7 +195,7 @@ async function runReceiptOcrExclusive(
     );
     recognitionPass = 1;
     const originalResult = await raceWithAbort(
-      worker.recognize(
+      recognize(worker,
         preparedImage,
         {},
         { text: true, blocks: true },
@@ -160,7 +219,7 @@ async function runReceiptOcrExclusive(
       );
       recognitionPass = 2;
       enhancedResult = await raceWithAbort(
-        worker.recognize(
+        recognize(worker,
           preparedImage,
           { rotateAuto: true },
           { text: true, blocks: true },
@@ -206,7 +265,7 @@ async function runReceiptOcrExclusive(
       );
       recognitionPass = 3;
       binaryResult = await raceWithAbort(
-        worker.recognize(binaryImage, {}, { text: true, blocks: true }),
+        recognize(worker, binaryImage, {}, { text: true, blocks: true }),
         signal,
       );
       releaseReceiptCanvas(binaryImage);
@@ -255,7 +314,7 @@ async function runReceiptOcrExclusive(
       );
       recognitionPass = 4;
       headerResult = await raceWithAbort(
-        worker.recognize(headerImage, {}, { text: true, blocks: true }),
+        recognize(worker, headerImage, {}, { text: true, blocks: true }),
         signal,
       );
 
@@ -275,7 +334,7 @@ async function runReceiptOcrExclusive(
       );
       recognitionPass = 5;
       invertedHeaderResult = await raceWithAbort(
-        worker.recognize(invertedHeaderImage, {}, { text: true, blocks: true }),
+        recognize(worker, invertedHeaderImage, {}, { text: true, blocks: true }),
         signal,
       );
     } catch (error) {
@@ -380,7 +439,7 @@ async function runReceiptOcrExclusive(
         );
         recognitionPass = 6;
         const focusedBodyResult = await raceWithAbort(
-          worker.recognize(focusedBodyImage, {}, { text: true, blocks: true }),
+          recognize(worker, focusedBodyImage, {}, { text: true, blocks: true }),
           signal,
         );
         focusedBodyText = focusedBodyResult.data.text.trim();
@@ -470,26 +529,25 @@ async function runReceiptOcrExclusive(
         : []),
     ]);
     const totalCandidateEntries: ReceiptCandidate<number>[] = [
-      { candidate: extractTotalCandidate(originalText, originalLines, originalResult.data.confidence) },
+      { candidate: totalFromPass(1, originalText, originalLines, originalResult.data.confidence) },
       ...(enhancedResult
-        ? [{ candidate: extractTotalCandidate(enhancedText, enhancedLines, enhancedResult.data.confidence) }]
+        ? [{ candidate: totalFromPass(2, enhancedText, enhancedLines, enhancedResult.data.confidence) }]
         : []),
       ...(binaryResult
-        ? [{ candidate: extractTotalCandidate(binaryText, binaryLines, binaryResult.data.confidence) }]
+        ? [{ candidate: totalFromPass(3, binaryText, binaryLines, binaryResult.data.confidence) }]
         : []),
       ...(focusedBodyText
-        ? [{ candidate: extractTotalCandidate(focusedBodyText, focusedBodyLines, focusedBodyConfidence) }]
+        ? [{ candidate: totalFromPass(6, focusedBodyText, focusedBodyLines, focusedBodyConfidence) }]
         : []),
     ];
     let totalCandidate = resolveReceiptFieldCandidate(totalCandidateEntries);
 
     // Re-read the total from the source image when no pass found a labeled
     // total, when confidence is low, or when passes disagree.
-    if (
-      !totalCandidateEntries.some(({ candidate }) => candidate.evidence === "labeledTotal") ||
-      totalCandidate.confidence < 75 ||
-      hasCandidateDisagreement(totalCandidateEntries)
-    ) {
+    const noLabel = !totalCandidateEntries.some(({ candidate }) => candidate.evidence === "labeledTotal");
+    const lowConfidence = totalCandidate.confidence < 75;
+    const disagreement = hasCandidateDisagreement(totalCandidateEntries);
+    if (noLabel || lowConfidence || disagreement) {
       try {
         focusedTotalImage = await prepareReceiptRegion(
           image,
@@ -507,7 +565,7 @@ async function runReceiptOcrExclusive(
         );
         recognitionPass = 7;
         const focusedTotalResult = await raceWithAbort(
-          worker.recognize(focusedTotalImage, {}, { text: true, blocks: true }),
+          recognize(worker, focusedTotalImage, {}, { text: true, blocks: true }),
           signal,
         );
         const focusedTotalText = focusedTotalResult.data.text.trim();
@@ -524,7 +582,7 @@ async function runReceiptOcrExclusive(
         totalCandidate = resolveReceiptFieldCandidate([
           ...totalCandidateEntries,
           {
-            candidate: extractTotalCandidate(
+            candidate: totalFromPass(7,
               focusedTotalText,
               focusedTotalLines,
               focusedTotalResult.data.confidence,
@@ -550,6 +608,24 @@ async function runReceiptOcrExclusive(
             // The next OCR run configures the page segmentation mode again.
           }
         }
+      }
+    }
+
+    if (onTotalDiagnostic) {
+      const diagnostic = buildTotalDiagnostic(timings, details, totalCandidate);
+      const rerunReasons: ReceiptTotalDiagnostic["rerunReasons"] = [];
+      if (noLabel) rerunReasons.push("noLabel");
+      if (lowConfidence) rerunReasons.push("lowConfidence");
+      if (disagreement) rerunReasons.push("disagreement");
+      try {
+        onTotalDiagnostic({
+          elapsedMs: performance.now() - startedAt,
+          passes: diagnostic,
+          rerunReasons,
+          selected: { amount: totalCandidate.value, confidence: totalCandidate.confidence },
+        });
+      } catch {
+        // A local diagnostic consumer cannot change the OCR result.
       }
     }
 
@@ -1001,6 +1077,55 @@ function resolveReceiptFieldCandidate<T extends string | number>(
     return { value: null, confidence: 0 };
   }
   return spelling?.select(selected.votes) ?? { value: selected.votes[0].value, confidence: selected.confidence };
+}
+
+function buildTotalDiagnostic(
+  timings: Map<number, { recognitionMs: number; status: "completed" | "failed" }>,
+  details: Map<number, { candidate: FieldCandidate<number>; evidence: TotalExtraction; rejectedTaxBaseAmounts: number[] }>,
+  selected: FieldCandidate<number>,
+): ReceiptTotalDiagnostic["passes"] {
+  const candidates = [...details.values()].map(({ candidate }) => candidate);
+  const hasLabel = candidates.some(({ evidence }) => evidence === "labeledTotal");
+  const voting = candidates.filter(({ value, evidence }) =>
+    value !== null && (!hasLabel || evidence === "labeledTotal"));
+  function groupScore(amount: number) {
+    const votes = voting.filter(({ value }) => value === amount);
+    return {
+      votes: votes.length,
+      score: scoreReceiptFieldVotes(votes.map(({ confidence }) => ({ confidence, fromHeader: false }))).score,
+    };
+  }
+
+  return [...timings].map(([pass, timing]) => {
+    const detail = details.get(pass);
+    const amount = detail?.candidate.value ?? null;
+    const row: ReceiptTotalDiagnostic["passes"][number] = {
+      pass: receiptOcrPasses[pass - 1],
+      ...timing,
+      amount,
+      confidence: detail?.candidate.confidence ?? null,
+      evidence: detail?.evidence ?? null,
+      rejectedTaxBaseAmounts: detail?.rejectedTaxBaseAmounts ?? [],
+      votes: null,
+      score: null,
+      decision: "notUsedForTotal",
+    };
+    if (timing.status === "failed") row.decision = "recognitionFailed";
+    else if (detail && amount === null) row.decision = "noCandidate";
+    else if (detail && amount !== null) {
+      if (hasLabel && detail.candidate.evidence !== "labeledTotal") {
+        row.decision = "inferredExcludedByLabel";
+      } else {
+        const { votes, score } = groupScore(amount);
+        row.votes = votes;
+        row.score = score;
+        if (amount === selected.value) row.decision = "selected";
+        else if (selected.value !== null && score === groupScore(selected.value).score) row.decision = "lostTie";
+        else row.decision = "lowerScore";
+      }
+    }
+    return row;
+  });
 }
 
 function normalizeReceiptFieldValue(value: string | number) {
@@ -1528,10 +1653,12 @@ export function extractTotalCandidate(
   rawText: string,
   lines: OCRLine[],
   fallbackConfidence: number,
+  onEvidence?: (reason: TotalExtraction, rejectedAmounts?: number[]) => void,
 ): FieldCandidate<number> {
   const normalizedLines = rawText.split(/\r?\n/).map((line) => line.normalize("NFKC"));
   const labeledTotal = extractLabeledTotals(normalizedLines).at(-1);
   if (labeledTotal) {
+    onEvidence?.(labeledTotal.labelIndex === labeledTotal.amountIndex ? "sameLineLabel" : "adjacentLineLabel");
     const confidences = extractLabeledTotals(lines.map((line) => line.text.normalize("NFKC")))
       .filter((total) => total.value === labeledTotal.value)
       .map(({ labelIndex, amountIndex }) =>
@@ -1544,7 +1671,7 @@ export function extractTotalCandidate(
     };
   }
 
-  const value = extractInferredTotalAmount(normalizedLines);
+  const value = extractInferredTotalAmount(normalizedLines, onEvidence);
   if (value === null) {
     return { value: null, confidence: 0 };
   }
@@ -1598,21 +1725,25 @@ function extractLabeledTotals(lines: string[]) {
   return totals;
 }
 
-function extractInferredTotalAmount(lines: string[]) {
+function extractInferredTotalAmount(lines: string[], onEvidence?: (reason: TotalExtraction, rejectedAmounts?: number[]) => void) {
   const hasProductRows = extractReceiptProductRows(lines).length > 0;
   for (const line of lines) {
     if (/(?:%|％)\s*(?:対象|対|TH|T\s*H)/i.test(line)) {
       if (hasProductRows) {
+        onEvidence?.("taxBaseBlockedByProductRows", extractCurrencyAmounts(line));
         return null;
       }
       const amounts = extractCurrencyAmounts(line);
       if (amounts.length > 0) {
+        onEvidence?.("taxBase");
         return Math.max(...amounts);
       }
     }
   }
 
-  return extractRepeatedCurrencyAmount(lines);
+  const repeated = extractRepeatedCurrencyAmount(lines);
+  onEvidence?.(repeated === null ? "noEligibleAmount" : "repeatedAmount");
+  return repeated;
 }
 
 export function toClientOCRResult(result: ReceiptOCRResult): ClientOCRResult {

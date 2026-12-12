@@ -1025,6 +1025,71 @@ describe("receipt OCR recognition passes", () => {
     });
   });
 
+
+  it("records a rejected tax-base candidate and keeps shop and date unchanged", async () => {
+    const page = { data: { text: "Amber Market\n2026年7月25日\n牛乳 ¥200\n8%対象 ¥746", confidence: 90 } };
+    recognize.mockResolvedValue(page);
+    const baseline = await runReceiptOcr(mockReceiptImage());
+    const diagnostic = vi.fn();
+    const result = await runReceiptOcr(mockReceiptImage(), undefined, undefined, undefined, diagnostic);
+
+    expect(result).toEqual(baseline);
+    expect(result).toMatchObject({ shop_name: "Amber Market", purchased_at: "2026-07-25", total_amount: null });
+    expect(diagnostic).toHaveBeenCalledOnce();
+    const trace = diagnostic.mock.calls[0][0];
+    expect(trace.passes).toContainEqual(expect.objectContaining({
+      pass: "original", amount: null, evidence: "taxBaseBlockedByProductRows", decision: "noCandidate",
+    }));
+    expect(trace.passes).toContainEqual(expect.objectContaining({
+      pass: "header", decision: "notUsedForTotal", recognitionMs: expect.any(Number),
+    }));
+    expect(trace.elapsedMs).toBeGreaterThanOrEqual(0);
+    expect(JSON.stringify(trace)).not.toMatch(/Amber Market|2026年|牛乳|raw_ocr_text/);
+  });
+
+  it("shows why two labeled errors beat a stronger single labeled amount", async () => {
+    const diagnostic = vi.fn();
+    for (const [text, confidence] of [["合計 ¥1000", 60], ["合計 ¥1000", 60], ["合計 ¥1200", 100]] as const) {
+      recognize.mockResolvedValueOnce({ data: { text, confidence } });
+    }
+    recognize.mockResolvedValue({ data: { text: "", confidence: 0 } });
+
+    const result = await runReceiptOcr(mockReceiptImage(), undefined, undefined, undefined, diagnostic);
+    expect(result.total_amount).toBe(1000);
+    const trace = diagnostic.mock.calls[0][0];
+    expect(trace.rerunReasons).toContain("disagreement");
+    expect(trace.selected.amount).toBe(1000);
+    expect(trace.passes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ pass: "original", amount: 1000, votes: 2, score: 91, decision: "selected" }),
+      expect.objectContaining({ pass: "binary", amount: 1200, votes: 1, score: 77, decision: "lowerScore" }),
+    ]));
+  });
+
+  it("reports tied votes and shows that changing pass order changes the selected amount", async () => {
+    for (const [first, second] of [[1200, 1000], [1000, 1200]]) {
+      const diagnostic = vi.fn();
+      recognize
+        .mockResolvedValueOnce({ data: { text: `合計 ¥${first}`, confidence: 90 } })
+        .mockResolvedValueOnce({ data: { text: `合計 ¥${second}`, confidence: 90 } })
+        .mockResolvedValue({ data: { text: "", confidence: 0 } });
+
+      const result = await runReceiptOcr(mockReceiptImage(), undefined, undefined, undefined, diagnostic);
+      expect(result.total_amount).toBe(first);
+      expect(diagnostic.mock.calls[0][0].passes).toContainEqual(expect.objectContaining({
+        pass: "enhanced", amount: second, decision: "lostTie",
+      }));
+    }
+  });
+
+  // Desired behavior. These remain expected failures until the selection rules change.
+  it.fails("does not treat a repeated subtotal as the amount payable", () => {
+    expect(extractTotalAmount("小計 ¥1000\n¥1000\n¥1000※")).toBeNull();
+  });
+
+  it.fails("does not infer a total from an isolated item count below the label", () => {
+    expect(extractTotalAmount("合計\n1\n商品 ¥1,200")).toBeNull();
+  });
+
   it("runs the focused total pass when all high-confidence totals are inferred", async () => {
     const image = mockReceiptImage();
     recognize.mockResolvedValue({ data: { text: "合計\n¥755", confidence: 100 } });
