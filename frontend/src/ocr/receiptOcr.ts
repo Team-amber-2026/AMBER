@@ -1719,6 +1719,7 @@ function extractLabeledTotals(lines: string[]) {
     }
 
     const afterKeyword = line.slice(keywordMatch.index + keywordMatch[0].length)
+      .replace(/^\s*(?:\(\s*(?:(?:消\s*費\s*)?税\s*込(?:み)?|内\s*税)\s*\)|(?:消\s*費\s*)?税\s*込(?:み)?)/, "")
       .split(/(?:お\s*預|預\s*り|お\s*釣|お\s*つ\s*り|現\s*金|小\s*計|(?:内\s*|外\s*)?消\s*費\s*税|税\s*額|内\s*税)/)[0];
     const sameLineAmount = extractPrioritizedTotalAmount(afterKeyword);
     const nextIndex = nextNonblankTotalLine(lines, index);

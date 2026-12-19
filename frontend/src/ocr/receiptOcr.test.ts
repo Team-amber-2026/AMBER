@@ -1090,6 +1090,9 @@ describe("receipt OCR recognition passes", () => {
   it("separates a same-line tax breakdown from the total", () => {
     expect(extractTotalAmount("合計 1200 税額 ¥109")).toBe(1200);
     expect(extractTotalAmount("合計 1200 消費税 ¥109")).toBe(1200);
+    expect(extractTotalAmount("合計（消費税込） ¥1200")).toBe(1200);
+    expect(extractTotalAmount("合計（内税）￥1,200")).toBe(1200);
+    expect(extractTotalAmount("合計 消費税込 1200 税額 ¥109")).toBe(1200);
   });
 
   it("reads a small adjacent total without a currency marker", () => {
