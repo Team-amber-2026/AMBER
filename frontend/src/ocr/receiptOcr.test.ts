@@ -1025,6 +1025,178 @@ describe("receipt OCR recognition passes", () => {
     });
   });
 
+
+  it("records a rejected tax-base candidate and keeps shop and date unchanged", async () => {
+    const page = { data: { text: "Amber Market\n2026年7月25日\n牛乳 ¥200\n8%対象 ¥746", confidence: 90 } };
+    recognize.mockResolvedValue(page);
+    const baseline = await runReceiptOcr(mockReceiptImage());
+    const diagnostic = vi.fn();
+    const result = await runReceiptOcr(mockReceiptImage(), undefined, undefined, undefined, diagnostic);
+
+    expect(result).toEqual(baseline);
+    expect(result).toMatchObject({ shop_name: "Amber Market", purchased_at: "2026-07-25", total_amount: null });
+    expect(diagnostic).toHaveBeenCalledOnce();
+    const trace = diagnostic.mock.calls[0][0];
+    expect(trace.passes).toContainEqual(expect.objectContaining({
+      pass: "original", amount: null, evidence: "taxBaseInsufficientEvidence", decision: "noCandidate",
+    }));
+    expect(trace.passes).toContainEqual(expect.objectContaining({
+      pass: "header", decision: "notUsedForTotal", recognitionMs: expect.any(Number),
+    }));
+    expect(trace.elapsedMs).toBeGreaterThanOrEqual(0);
+    expect(JSON.stringify(trace)).not.toMatch(/Amber Market|2026年|牛乳|raw_ocr_text/);
+  });
+
+  it("shows why two labeled errors beat a stronger single labeled amount", async () => {
+    const diagnostic = vi.fn();
+    for (const [text, confidence] of [["合計 ¥1000", 60], ["合計 ¥1000", 60], ["合計 ¥1200", 100]] as const) {
+      recognize.mockResolvedValueOnce({ data: { text, confidence } });
+    }
+    recognize.mockResolvedValue({ data: { text: "", confidence: 0 } });
+
+    const result = await runReceiptOcr(mockReceiptImage(), undefined, undefined, undefined, diagnostic);
+    expect(result.total_amount).toBe(1000);
+    const trace = diagnostic.mock.calls[0][0];
+    expect(trace.rerunReasons).toContain("disagreement");
+    expect(trace.selected.amount).toBe(1000);
+    expect(trace.passes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ pass: "original", amount: 1000, votes: 2, score: 91, decision: "selected" }),
+      expect.objectContaining({ pass: "binary", amount: 1200, votes: 1, score: 77, decision: "lowerScore" }),
+    ]));
+  });
+
+  it("reports tied votes and shows that changing pass order changes the selected amount", async () => {
+    for (const [first, second] of [[1200, 1000], [1000, 1200]]) {
+      const diagnostic = vi.fn();
+      recognize
+        .mockResolvedValueOnce({ data: { text: `合計 ¥${first}`, confidence: 90 } })
+        .mockResolvedValueOnce({ data: { text: `合計 ¥${second}`, confidence: 90 } })
+        .mockResolvedValue({ data: { text: "", confidence: 0 } });
+
+      const result = await runReceiptOcr(mockReceiptImage(), undefined, undefined, undefined, diagnostic);
+      expect(result.total_amount).toBe(first);
+      expect(diagnostic.mock.calls[0][0].passes).toContainEqual(expect.objectContaining({
+        pass: "enhanced", amount: second, decision: "lostTie",
+      }));
+    }
+  });
+
+  it("keeps a same-line total followed by an unrelated three-digit number", () => {
+    expect(extractTotalAmount("合計 ¥500\n100\nお預り ¥1000\nお釣り ¥500")).toBe(500);
+    expect(extractTotalAmount("合計 ¥500\n100")).toBe(500);
+    expect(extractTotalAmount("2数\n¥1200\n消費税\n:¥120\n合計\n¥1\n320")).toBe(1320);
+  });
+
+  it("separates a same-line tax breakdown from the total", () => {
+    expect(extractTotalAmount("合計 1200 税額 ¥109")).toBe(1200);
+    expect(extractTotalAmount("合計 1200 消費税 ¥109")).toBe(1200);
+    expect(extractTotalAmount("合計（消費税込） ¥1200")).toBe(1200);
+    expect(extractTotalAmount("合計（内税）￥1,200")).toBe(1200);
+    expect(extractTotalAmount("合計 消費税込 1200 税額 ¥109")).toBe(1200);
+  });
+
+  it("reads a small adjacent total without a currency marker", () => {
+    expect(extractTotalAmount("合計\n80")).toBe(80);
+  });
+
+  it("keeps independent repeated totals when cash equals the amount payable", () => {
+    expect(extractTotalAmount("¥1000\n¥1000\n現金 ¥1000\nお釣り ¥0")).toBe(1000);
+    expect(extractTotalAmount("¥1000\n現金\n¥1000\nお釣り ¥0")).toBeNull();
+  });
+
+  it("requires external tax evidence before adding tax to a subtotal", () => {
+    expect(extractTotalAmount("税込小計 ¥1100\n消費税 ¥100\n合計 ¥1")).toBe(1);
+    expect(extractTotalAmount("小計 ¥1100\n消費税 ¥100\n合計 ¥1")).toBe(1);
+    expect(extractTotalAmount("税抜小計 ¥1100\n消費税 ¥110\n合計 ¥1")).toBe(1210);
+    expect(extractTotalAmount("小計 ¥1100\n外消費税 ¥110\n合計 ¥1")).toBe(1210);
+  });
+
+  it("does not treat a repeated subtotal as the amount payable", () => {
+    expect(extractTotalAmount("小計 ¥1000\n¥1000\n¥1000※")).toBeNull();
+  });
+
+  it("does not infer a total from an isolated item count below the label", () => {
+    expect(extractTotalAmount("合計\n1\n商品 ¥1,200")).toBeNull();
+  });
+
+  it("keeps a standalone repeated amount but rejects a subtotal echoed in a tax breakdown", () => {
+    expect(extractTotalAmount("¥646\n8%\n¥646\n(内消費税 ¥47)")).toBe(646);
+    expect(extractTotalAmount("¥5,100\n¥510\n¥5,610\n(10%\n¥5,100)\n(税額 ¥510)")).toBeNull();
+    expect(extractTotalAmount("¥646\n¥646\n¥670\n¥670")).toBeNull();
+  });
+
+  it("uses a nearby subtotal and tax to recover a truncated prefixed amount", () => {
+    const diagnostic = vi.fn();
+    expect(extractTotalCandidate("小計\n2数\n¥1,730\n消費税\n¥173\n合計 ¥1\n現金 ¥2,000\nお釣り ¥97", [], 90, diagnostic))
+      .toEqual({ value: 1903, confidence: 90, evidence: "labeledTotal" });
+    expect(diagnostic).toHaveBeenCalledWith("subtotalPlusTax");
+    expect(extractTotalAmount("小計 ¥1000\n消費税 ¥100\n値引 ¥300\n合計 ¥80")).toBe(80);
+    expect(extractTotalAmount("小計 ¥1000\n内消費税 ¥100\n合計 ¥1")).toBe(1);
+    expect(extractTotalAmount("合計 ¥1")).toBe(1);
+    expect(extractTotalAmount("合計 2 ¥1,200 お預り ¥2,000")).toBe(1200);
+    expect(extractTotalAmount("合計 お預り ¥2,000")).toBeNull();
+  });
+
+  it("reconciles a printed gross amount with a split tax breakdown", () => {
+    const text = "外\n¥780\n外\n¥780\n¥5,100\n¥510\n¥5,610\n(10% 対象\n¥5,100)\n(10%税額\n¥510)";
+    expect(extractTotalAmount(text)).toBe(5610);
+    expect(extractTotalAmount(text.replace("¥5,610", "¥5,601"))).toBeNull();
+  });
+
+  it("recovers a split reduced-rate tax base only with matching marked prices and tax", () => {
+    const text = "おにぎり\n¥348軽\n¥398軽\n8 %対象\n\n¥746)\n¥55)";
+    expect(extractTotalAmount(text)).toBe(746);
+    expect(extractTotalAmount(text.replace("¥55)", "¥31)"))).toBeNull();
+    expect(extractTotalAmount(text + "\n10%対象 ¥100")).toBeNull();
+  });
+
+  it("reads a currency amount separated from the total label by a blank OCR line", () => {
+    expect(extractTotalAmount("合計\n\n¥16, 730\nお預り")).toBe(16730);
+    expect(extractTotalAmount("合計\n\nお預り\n¥16,730")).toBeNull();
+    expect(extractTotalAmount("合計\n\n¥5\n\n458\nお預り ¥6,058\nお釣り ¥600")).toBe(5458);
+    expect(extractTotalAmount("合計 ¥5\nお預り ¥458")).toBe(5);
+    expect(extractTotalAmount("合計 ¥1,200\n総額\n999")).toBe(1200);
+  });
+
+  it("requires corroboration for a tax base when products are present", () => {
+    const items = "サンド ¥348\nお弁当 ¥398";
+    const single = "8%対象 ¥746\n内消費税 ¥55";
+    expect(extractTotalAmount([items, single].join("\n"))).toBe(746);
+    expect(extractTotalAmount([items, single, "10%対象 ¥100"].join("\n"))).toBeNull();
+    expect(extractTotalAmount([items, single, "値引 ¥50"].join("\n"))).toBeNull();
+    expect(extractTotalAmount("10% 対 象 16,730\n内消費税 1,521\n修理 ¥2,000")).toBeNull();
+  });
+
+  it("does not let a bare adjacent amount disqualify other inferred evidence", async () => {
+    const repeated = { data: { text: "¥1300\n¥1300", confidence: 90 } };
+    recognize
+      .mockResolvedValueOnce({ data: { text: "合計\n1200", confidence: 35 } })
+      .mockResolvedValueOnce(repeated)
+      .mockResolvedValueOnce(repeated)
+      .mockResolvedValue({ data: { text: "", confidence: 0 } });
+    const diagnostic = vi.fn();
+
+    const result = await runReceiptOcr(mockReceiptImage(), undefined, undefined, undefined, diagnostic);
+
+    expect(result.total_amount).toBe(1300);
+    expect(diagnostic.mock.calls[0][0].passes).toContainEqual(expect.objectContaining({
+      pass: "original", evidence: "adjacentLineLabel", decision: "lowerScore",
+    }));
+  });
+
+  it("does not call a diagnostic consumer outside development", async () => {
+    vi.stubEnv("DEV", false);
+    try {
+      const diagnostic = vi.fn();
+      recognize.mockResolvedValue({ data: { text: "合計 ¥80", confidence: 95 } });
+      const result = await runReceiptOcr(mockReceiptImage(), undefined, undefined, undefined, diagnostic);
+      expect(result.total_amount).toBe(80);
+      expect(diagnostic).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("runs the focused total pass when all high-confidence totals are inferred", async () => {
     const image = mockReceiptImage();
     recognize.mockResolvedValue({ data: { text: "合計\n¥755", confidence: 100 } });

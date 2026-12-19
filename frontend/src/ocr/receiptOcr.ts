@@ -86,14 +86,41 @@ function getWorker() {
   return workerPromise;
 }
 
+const receiptOcrPasses = [
+  "original", "enhanced", "binary", "header", "invertedHeader", "focusedBody", "focusedTotal",
+] as const;
+
+type TotalEvidence = "sameLineLabel" | "adjacentLineLabel" | "splitLineLabel" | "subtotalPlusTax" | "taxBase" | "repeatedAmount";
+type TotalExtraction = TotalEvidence | "taxBaseInsufficientEvidence" | "multipleTaxRates" | "noEligibleAmount";
+
+export type ReceiptTotalDiagnostic = {
+  elapsedMs: number;
+  passes: Array<{
+    pass: typeof receiptOcrPasses[number];
+    recognitionMs: number;
+    status: "completed" | "failed";
+    amount: number | null;
+    confidence: number | null;
+    evidence: TotalExtraction | null;
+    rejectedTaxBaseAmounts: number[];
+    votes: number | null;
+    score: number | null;
+    decision: "selected" | "lowerScore" | "lostTie" | "inferredExcludedByLabel" | "noCandidate" | "notUsedForTotal" | "recognitionFailed";
+  }>;
+  rerunReasons: Array<"noLabel" | "lowConfidence" | "disagreement">;
+  selected: { amount: number | null; confidence: number };
+};
+
 export function runReceiptOcr(
   image: File,
   onProgress?: ProgressListener,
   signal?: AbortSignal,
   crop?: ReceiptImageCrop,
+  onTotalDiagnostic?: (diagnostic: ReceiptTotalDiagnostic) => void,
 ): Promise<ReceiptOCRResult> {
   return enqueueOcr(
-    () => runReceiptOcrExclusive(image, onProgress, signal, crop),
+    () => runReceiptOcrExclusive(image, onProgress, signal, crop,
+      import.meta.env.DEV ? onTotalDiagnostic : undefined),
     signal,
   );
 }
@@ -103,7 +130,39 @@ async function runReceiptOcrExclusive(
   onProgress?: ProgressListener,
   signal?: AbortSignal,
   crop?: ReceiptImageCrop,
+  onTotalDiagnostic?: (diagnostic: ReceiptTotalDiagnostic) => void,
 ): Promise<ReceiptOCRResult> {
+  const startedAt = onTotalDiagnostic ? performance.now() : 0;
+  const timings = new Map<number, { recognitionMs: number; status: "completed" | "failed" }>();
+  const details = new Map<number, { candidate: FieldCandidate<number>; evidence: TotalExtraction; rejectedTaxBaseAmounts: number[] }>();
+
+  function recognize(ocrWorker: Worker, ...args: Parameters<Worker["recognize"]>) {
+    if (!onTotalDiagnostic) return ocrWorker.recognize(...args);
+    const pass = recognitionPass;
+    const started = performance.now();
+    return ocrWorker.recognize(...args).then(
+      (result) => {
+        timings.set(pass, { recognitionMs: performance.now() - started, status: "completed" });
+        return result;
+      },
+      (error: unknown) => {
+        timings.set(pass, { recognitionMs: performance.now() - started, status: "failed" });
+        throw error;
+      },
+    );
+  }
+
+  function totalFromPass(pass: number, ...args: [string, OCRLine[], number]) {
+    let evidence: TotalExtraction = "noEligibleAmount";
+    let rejectedTaxBaseAmounts: number[] = [];
+    const candidate = extractTotalCandidate(...args, onTotalDiagnostic ? (reason, amounts) => {
+      evidence = reason;
+      rejectedTaxBaseAmounts = amounts ?? [];
+    } : undefined);
+    if (onTotalDiagnostic) details.set(pass, { candidate, evidence, rejectedTaxBaseAmounts });
+    return candidate;
+  }
+
   progressListener = onProgress ?? null;
   let preparedImage: HTMLCanvasElement | null = null;
   let binaryImage: HTMLCanvasElement | null = null;
@@ -136,7 +195,7 @@ async function runReceiptOcrExclusive(
     );
     recognitionPass = 1;
     const originalResult = await raceWithAbort(
-      worker.recognize(
+      recognize(worker,
         preparedImage,
         {},
         { text: true, blocks: true },
@@ -160,7 +219,7 @@ async function runReceiptOcrExclusive(
       );
       recognitionPass = 2;
       enhancedResult = await raceWithAbort(
-        worker.recognize(
+        recognize(worker,
           preparedImage,
           { rotateAuto: true },
           { text: true, blocks: true },
@@ -206,7 +265,7 @@ async function runReceiptOcrExclusive(
       );
       recognitionPass = 3;
       binaryResult = await raceWithAbort(
-        worker.recognize(binaryImage, {}, { text: true, blocks: true }),
+        recognize(worker, binaryImage, {}, { text: true, blocks: true }),
         signal,
       );
       releaseReceiptCanvas(binaryImage);
@@ -255,7 +314,7 @@ async function runReceiptOcrExclusive(
       );
       recognitionPass = 4;
       headerResult = await raceWithAbort(
-        worker.recognize(headerImage, {}, { text: true, blocks: true }),
+        recognize(worker, headerImage, {}, { text: true, blocks: true }),
         signal,
       );
 
@@ -275,7 +334,7 @@ async function runReceiptOcrExclusive(
       );
       recognitionPass = 5;
       invertedHeaderResult = await raceWithAbort(
-        worker.recognize(invertedHeaderImage, {}, { text: true, blocks: true }),
+        recognize(worker, invertedHeaderImage, {}, { text: true, blocks: true }),
         signal,
       );
     } catch (error) {
@@ -380,7 +439,7 @@ async function runReceiptOcrExclusive(
         );
         recognitionPass = 6;
         const focusedBodyResult = await raceWithAbort(
-          worker.recognize(focusedBodyImage, {}, { text: true, blocks: true }),
+          recognize(worker, focusedBodyImage, {}, { text: true, blocks: true }),
           signal,
         );
         focusedBodyText = focusedBodyResult.data.text.trim();
@@ -470,26 +529,25 @@ async function runReceiptOcrExclusive(
         : []),
     ]);
     const totalCandidateEntries: ReceiptCandidate<number>[] = [
-      { candidate: extractTotalCandidate(originalText, originalLines, originalResult.data.confidence) },
+      { candidate: totalFromPass(1, originalText, originalLines, originalResult.data.confidence) },
       ...(enhancedResult
-        ? [{ candidate: extractTotalCandidate(enhancedText, enhancedLines, enhancedResult.data.confidence) }]
+        ? [{ candidate: totalFromPass(2, enhancedText, enhancedLines, enhancedResult.data.confidence) }]
         : []),
       ...(binaryResult
-        ? [{ candidate: extractTotalCandidate(binaryText, binaryLines, binaryResult.data.confidence) }]
+        ? [{ candidate: totalFromPass(3, binaryText, binaryLines, binaryResult.data.confidence) }]
         : []),
       ...(focusedBodyText
-        ? [{ candidate: extractTotalCandidate(focusedBodyText, focusedBodyLines, focusedBodyConfidence) }]
+        ? [{ candidate: totalFromPass(6, focusedBodyText, focusedBodyLines, focusedBodyConfidence) }]
         : []),
     ];
     let totalCandidate = resolveReceiptFieldCandidate(totalCandidateEntries);
 
     // Re-read the total from the source image when no pass found a labeled
     // total, when confidence is low, or when passes disagree.
-    if (
-      !totalCandidateEntries.some(({ candidate }) => candidate.evidence === "labeledTotal") ||
-      totalCandidate.confidence < 75 ||
-      hasCandidateDisagreement(totalCandidateEntries)
-    ) {
+    const noLabel = !totalCandidateEntries.some(({ candidate }) => candidate.evidence === "labeledTotal");
+    const lowConfidence = totalCandidate.confidence < 75;
+    const disagreement = hasCandidateDisagreement(totalCandidateEntries);
+    if (noLabel || lowConfidence || disagreement) {
       try {
         focusedTotalImage = await prepareReceiptRegion(
           image,
@@ -507,7 +565,7 @@ async function runReceiptOcrExclusive(
         );
         recognitionPass = 7;
         const focusedTotalResult = await raceWithAbort(
-          worker.recognize(focusedTotalImage, {}, { text: true, blocks: true }),
+          recognize(worker, focusedTotalImage, {}, { text: true, blocks: true }),
           signal,
         );
         const focusedTotalText = focusedTotalResult.data.text.trim();
@@ -524,7 +582,7 @@ async function runReceiptOcrExclusive(
         totalCandidate = resolveReceiptFieldCandidate([
           ...totalCandidateEntries,
           {
-            candidate: extractTotalCandidate(
+            candidate: totalFromPass(7,
               focusedTotalText,
               focusedTotalLines,
               focusedTotalResult.data.confidence,
@@ -550,6 +608,24 @@ async function runReceiptOcrExclusive(
             // The next OCR run configures the page segmentation mode again.
           }
         }
+      }
+    }
+
+    if (onTotalDiagnostic) {
+      const diagnostic = buildTotalDiagnostic(timings, details, totalCandidate);
+      const rerunReasons: ReceiptTotalDiagnostic["rerunReasons"] = [];
+      if (noLabel) rerunReasons.push("noLabel");
+      if (lowConfidence) rerunReasons.push("lowConfidence");
+      if (disagreement) rerunReasons.push("disagreement");
+      try {
+        onTotalDiagnostic({
+          elapsedMs: performance.now() - startedAt,
+          passes: diagnostic,
+          rerunReasons,
+          selected: { amount: totalCandidate.value, confidence: totalCandidate.confidence },
+        });
+      } catch {
+        // A local diagnostic consumer cannot change the OCR result.
       }
     }
 
@@ -1001,6 +1077,55 @@ function resolveReceiptFieldCandidate<T extends string | number>(
     return { value: null, confidence: 0 };
   }
   return spelling?.select(selected.votes) ?? { value: selected.votes[0].value, confidence: selected.confidence };
+}
+
+function buildTotalDiagnostic(
+  timings: Map<number, { recognitionMs: number; status: "completed" | "failed" }>,
+  details: Map<number, { candidate: FieldCandidate<number>; evidence: TotalExtraction; rejectedTaxBaseAmounts: number[] }>,
+  selected: FieldCandidate<number>,
+): ReceiptTotalDiagnostic["passes"] {
+  const candidates = [...details.values()].map(({ candidate }) => candidate);
+  const hasLabel = candidates.some(({ evidence }) => evidence === "labeledTotal");
+  const voting = candidates.filter(({ value, evidence }) =>
+    value !== null && (!hasLabel || evidence === "labeledTotal"));
+  function groupScore(amount: number) {
+    const votes = voting.filter(({ value }) => value === amount);
+    return {
+      votes: votes.length,
+      score: scoreReceiptFieldVotes(votes.map(({ confidence }) => ({ confidence, fromHeader: false }))).score,
+    };
+  }
+
+  return [...timings].map(([pass, timing]) => {
+    const detail = details.get(pass);
+    const amount = detail?.candidate.value ?? null;
+    const row: ReceiptTotalDiagnostic["passes"][number] = {
+      pass: receiptOcrPasses[pass - 1],
+      ...timing,
+      amount,
+      confidence: detail?.candidate.confidence ?? null,
+      evidence: detail?.evidence ?? null,
+      rejectedTaxBaseAmounts: detail?.rejectedTaxBaseAmounts ?? [],
+      votes: null,
+      score: null,
+      decision: "notUsedForTotal",
+    };
+    if (timing.status === "failed") row.decision = "recognitionFailed";
+    else if (detail && amount === null) row.decision = "noCandidate";
+    else if (detail && amount !== null) {
+      if (hasLabel && detail.candidate.evidence !== "labeledTotal") {
+        row.decision = "inferredExcludedByLabel";
+      } else {
+        const { votes, score } = groupScore(amount);
+        row.votes = votes;
+        row.score = score;
+        if (amount === selected.value) row.decision = "selected";
+        else if (selected.value !== null && score === groupScore(selected.value).score) row.decision = "lostTie";
+        else row.decision = "lowerScore";
+      }
+    }
+    return row;
+  });
 }
 
 function normalizeReceiptFieldValue(value: string | number) {
@@ -1528,10 +1653,12 @@ export function extractTotalCandidate(
   rawText: string,
   lines: OCRLine[],
   fallbackConfidence: number,
+  onEvidence?: (reason: TotalExtraction, rejectedAmounts?: number[]) => void,
 ): FieldCandidate<number> {
   const normalizedLines = rawText.split(/\r?\n/).map((line) => line.normalize("NFKC"));
-  const labeledTotal = extractLabeledTotals(normalizedLines).at(-1);
+  const labeledTotal = selectLabeledTotal(normalizedLines);
   if (labeledTotal) {
+    onEvidence?.(labeledTotal.evidence);
     const confidences = extractLabeledTotals(lines.map((line) => line.text.normalize("NFKC")))
       .filter((total) => total.value === labeledTotal.value)
       .map(({ labelIndex, amountIndex }) =>
@@ -1540,11 +1667,11 @@ export function extractTotalCandidate(
     return {
       value: labeledTotal.value,
       confidence: confidences.length > 0 ? Math.max(...confidences) : fallbackConfidence,
-      evidence: "labeledTotal",
+      evidence: isWeakAdjacentTotal(labeledTotal, normalizedLines) ? "inferredTotal" : "labeledTotal",
     };
   }
 
-  const value = extractInferredTotalAmount(normalizedLines);
+  const value = extractInferredTotalAmount(normalizedLines, onEvidence);
   if (value === null) {
     return { value: null, confidence: 0 };
   }
@@ -1563,11 +1690,23 @@ export function extractTotalCandidate(
 
 export function extractTotalAmount(rawText: string) {
   const lines = rawText.split(/\r?\n/).map((line) => line.normalize("NFKC"));
-  return extractLabeledTotals(lines).at(-1)?.value ?? extractInferredTotalAmount(lines);
+  return selectLabeledTotal(lines)?.value ?? extractInferredTotalAmount(lines);
 }
 
+function isWeakAdjacentTotal(total: { evidence: TotalEvidence; amountIndex: number }, lines: string[]) {
+  return total.evidence === "adjacentLineLabel" && !/[¥\\]|^Y\d|円/.test(lines[total.amountIndex].trim());
+}
+
+function selectLabeledTotal(lines: string[]) {
+  const totals = extractLabeledTotals(lines);
+  return totals.filter((total) => !isWeakAdjacentTotal(total, lines)).at(-1) ?? totals.at(-1);
+}
+
+const cashLabel = /(?:現\s*金|(?:お\s*)?預\s*(?:か\s*)?り)/;
+const changeLabel = /(?:お\s*(?:釣\s*り?|つ\s*り|的\s*り)|釣\s*(?:り|銭))/;
+
 function extractLabeledTotals(lines: string[]) {
-  const totals: Array<{ value: number; labelIndex: number; amountIndex: number }> = [];
+  const totals: Array<{ value: number; labelIndex: number; amountIndex: number; evidence: TotalEvidence }> = [];
 
   for (const [index, line] of lines.entries()) {
     const keywordMatch = totalKeywords.exec(line);
@@ -1579,40 +1718,194 @@ function extractLabeledTotals(lines: string[]) {
       continue;
     }
 
-    const afterKeyword = line.slice(keywordMatch.index + keywordMatch[0].length);
+    const afterKeyword = line.slice(keywordMatch.index + keywordMatch[0].length)
+      .replace(/^\s*(?:\(\s*(?:(?:消\s*費\s*)?税\s*込(?:み)?|内\s*税)\s*\)|(?:消\s*費\s*)?税\s*込(?:み)?)/, "")
+      .split(/(?:お\s*預|預\s*り|お\s*釣|お\s*つ\s*り|現\s*金|小\s*計|(?:内\s*|外\s*)?消\s*費\s*税|税\s*額|内\s*税)/)[0];
     const sameLineAmount = extractPrioritizedTotalAmount(afterKeyword);
-    if (sameLineAmount !== null) {
-      totals.push({ value: sameLineAmount, labelIndex: index, amountIndex: index });
+    const nextIndex = nextNonblankTotalLine(lines, index);
+    const nextLine = lines[nextIndex]?.trim() ?? "";
+    const looksLikeItemCount = /^\d{1,2}$/.test(nextLine) &&
+      !!parseReceiptProductPrice(lines[nextNonblankTotalLine(lines, nextIndex)] ?? "")?.name;
+    const nextLineAmount = bareAmountLine.test(nextLine) && !looksLikeItemCount
+      ? extractPrioritizedTotalAmount(nextLine)
+      : null;
+    const head = (sameLineAmount !== null ? afterKeyword : nextLine).trim();
+    const headMatch = /^[¥\\Y]\s*([1-9]\d{0,2})$/.exec(head);
+    const tailIndex = sameLineAmount !== null ? nextIndex : nextNonblankTotalLine(lines, nextIndex);
+    const tail = lines[tailIndex]?.trim() ?? "";
+    const corroborated = totalFromAdjacentSubtotalAndTax(lines, index);
+    const joined = headMatch && /^\d{3}$/.test(tail) ? Number(headMatch[1] + tail) : null;
+    if (joined !== null && (joined === corroborated ||
+      matchesCashAndChange(lines, tailIndex, joined) || confirmsSplitTotalWithTax(lines, index, joined))) {
+      totals.push({
+        value: joined,
+        labelIndex: index, amountIndex: tailIndex, evidence: "splitLineLabel",
+      });
       continue;
     }
 
-    const nextLine = lines[index + 1];
-    if (nextLine !== undefined && !isNonMonetaryTotalLine(nextLine) && bareAmountLine.test(nextLine.trim())) {
-      const nextLineAmount = extractPrioritizedTotalAmount(nextLine);
-      if (nextLineAmount !== null) {
-        totals.push({ value: nextLineAmount, labelIndex: index, amountIndex: index + 1 });
-      }
+    const value = sameLineAmount ?? nextLineAmount;
+    // A truncated prefix of a verified total is common when an OCR column splits.
+    if (corroborated !== null && (value === null ||
+      (value !== corroborated && String(corroborated).startsWith(String(value))))) {
+      totals.push({ value: corroborated, labelIndex: index, amountIndex: index, evidence: "subtotalPlusTax" });
+    } else if (value !== null) {
+      const sameLine = sameLineAmount !== null;
+      totals.push({
+        value, labelIndex: index, amountIndex: sameLine ? index : nextIndex,
+        evidence: sameLine ? "sameLineLabel" : "adjacentLineLabel",
+      });
     }
   }
 
   return totals;
 }
 
-function extractInferredTotalAmount(lines: string[]) {
-  const hasProductRows = extractReceiptProductRows(lines).length > 0;
-  for (const line of lines) {
-    if (/(?:%|％)\s*(?:対象|対|TH|T\s*H)/i.test(line)) {
-      if (hasProductRows) {
-        return null;
-      }
-      const amounts = extractCurrencyAmounts(line);
-      if (amounts.length > 0) {
-        return Math.max(...amounts);
-      }
+function nextNonblankTotalLine(lines: string[], index: number) {
+  let next = index + 1;
+  while (next < index + 3 && lines[next]?.trim() === "") next += 1;
+  return next;
+}
+
+function confirmsSplitTotalWithTax(lines: string[], labelIndex: number, total: number) {
+  const [subtotalLabel, subtotalText, taxLabel, taxText] = lines
+    .slice(Math.max(0, labelIndex - 9), labelIndex)
+    .map((line) => line.trim()).filter(Boolean).slice(-4);
+  if (!taxText || !/^(?:外\s*)?消\s*費\s*税$/.test(taxLabel) || /税\s*込/.test(subtotalLabel)) {
+    return false;
+  }
+  const subtotal = readBreakdownAmount(subtotalText);
+  // OCR may leave one stray character before the currency marker.
+  const tax = readBreakdownAmount(taxText.replace(/^[^\d¥\\Y]\s*(?=[¥\\Y])/, ""));
+  return subtotal !== null && tax !== null && subtotal + tax === total &&
+    [8, 10].some((rate) => Math.abs(subtotal * rate / 100 - tax) < 1);
+}
+
+function matchesCashAndChange(lines: string[], totalIndex: number, total: number) {
+  const payment = lines.slice(totalIndex + 1, totalIndex + 16).filter((line) => line.trim());
+  const changeIndex = payment.findIndex((line) => changeLabel.test(line));
+  if (changeIndex < 1) return false;
+  const changeText = payment[changeIndex].split(changeLabel)[1].trim() || payment[changeIndex + 1]?.trim() || "";
+  const change = /^[¥\\Y]?\s*0(?:\s*円)?$/.test(changeText) ? 0 : readBreakdownAmount(changeText);
+  if (change === null) return false;
+
+  const cashIndex = payment.findIndex((line) => cashLabel.test(line));
+  if (cashIndex >= changeIndex) return false;
+  const cashText = cashIndex < 0
+    ? payment[changeIndex - 1].trim()
+    : payment[cashIndex].split(cashLabel)[1].trim() ||
+      (cashIndex + 1 < changeIndex ? payment[cashIndex + 1].trim() : "");
+  // A currency-only amount directly above the change can supply a missing cash label.
+  if (cashIndex < 0 && !/^[¥\\Y]|円$/.test(cashText)) return false;
+  return readBreakdownAmount(cashText) === total + change;
+}
+
+function totalFromAdjacentSubtotalAndTax(lines: string[], labelIndex: number) {
+  // Require a contiguous summary at the end of the item list, with no
+  // intervening discount, payment or included-tax breakdown.
+  const summary = lines.slice(Math.max(0, labelIndex - 7), labelIndex).join("\n");
+  const amount = "(?:[¥\\\\]\\s*)?(\\d{1,3}(?:,\\s*\\d{3})+|\\d+)(?:\\s*円)?";
+  const pattern = new RegExp(
+    "^\\s*(税\\s*抜(?:き)?\\s*)?小\\s*計(?:[ \\t]+\\d+\\s*(?:点|個|品|数))?\\s*(?:\\d+\\s*(?:点|個|品|数)\\s*)?" +
+    amount + "\\s*(外\\s*)?消\\s*費\\s*税\\s*" + amount + "\\s*(?![\\s\\S])",
+    "m",
+  );
+  const match = pattern.exec(summary);
+  if (!match) return null;
+  const [, netLabel, subtotalText, externalLabel, taxText] = match;
+  const subtotal = Number(subtotalText.replace(/[,\s]/g, ""));
+  const tax = Number(taxText.replace(/[,\s]/g, ""));
+  const total = subtotal + tax;
+  if (tax <= 0 || tax > subtotal * 0.1 || !Number.isSafeInteger(total)) return null;
+  return netLabel || externalLabel || matchesCashAndChange(lines, labelIndex, total) ? total : null;
+}
+
+const taxBaseLabel = /^\s*\(?\s*(\d{1,2})\s*%\s*(?:対\s*象|対|TH|T\s*H)/i;
+const includedTaxLabel = /(?:内\s*消\s*費\s*税|内\s*税)/;
+const externalTaxLabel = /(?:外\s*(?:税|\d+\s*%)|税\s*抜)/;
+
+function readBreakdownAmount(line: string) {
+  const value = line.trim().replace(/\)$/, "").trim();
+  return bareAmountLine.test(value) ? extractPrioritizedTotalAmount(value) : null;
+}
+
+function totalConfirmedByTaxBreakdown(lines: string[]) {
+  const totals = new Set<number>();
+  for (const [index, line] of lines.entries()) {
+    // Some OCR layouts split both parenthesized breakdown labels from their
+    // amounts. Require a matching rate, tax label and printed gross above.
+    const base = /^\s*\(\s*(8|10)\s*%[^\d]*.*$/.exec(line);
+    if (!base || /税|税込/.test(line) || extractCurrencyAmounts(line).length) continue;
+    const taxLabel = lines[index + 2]?.match(/^\s*\(\s*(8|10)\s*%.*税/);
+    if (!taxLabel || taxLabel[1] !== base[1] || extractCurrencyAmounts(lines[index + 2]).length) continue;
+    const baseLine = lines[index + 1] ?? "";
+    const taxLine = lines[index + 3] ?? "";
+    if (!/\)\s*$/.test(baseLine) || !/\)\s*$/.test(taxLine)) continue;
+    const subtotal = readBreakdownAmount(baseLine);
+    const tax = readBreakdownAmount(taxLine);
+    if (subtotal === null || tax === null || Math.abs(subtotal * Number(base[1]) / 100 - tax) >= 1) continue;
+    const gross = subtotal + tax;
+    if (Number.isSafeInteger(gross) && readBreakdownAmount(lines[index - 1] ?? "") === gross) totals.add(gross);
+  }
+  return totals.size === 1 ? [...totals][0] : null;
+}
+
+function extractInferredTotalAmount(lines: string[], onEvidence?: (reason: TotalExtraction, rejectedAmounts?: number[]) => void) {
+  const rows = lines.filter((line) => line.trim());
+  const taxBases = rows.flatMap((line, index) => {
+    const match = taxBaseLabel.exec(line);
+    if (!match) return [];
+    return [{
+      rate: Number(match[1]),
+      amount: extractPrioritizedTotalAmount(line.slice(match[0].length)) ??
+        readBreakdownAmount(rows[index + 1] ?? ""),
+      index,
+    }];
+  });
+  const hasMultipleRates = new Set(taxBases.map(({ rate }) => rate)).size > 1;
+  const taxAmounts = [...new Set(taxBases.flatMap(({ amount }) => amount === null ? [] : [amount]))];
+  const breakdownTotal = !hasMultipleRates ? totalConfirmedByTaxBreakdown(rows) : null;
+  if (breakdownTotal !== null) {
+    onEvidence?.("subtotalPlusTax");
+    return breakdownTotal;
+  }
+  const repeated = extractRepeatedCurrencyAmount(rows, new Set(taxAmounts));
+  if (repeated !== null) {
+    onEvidence?.("repeatedAmount");
+    return repeated;
+  }
+
+  if (!hasMultipleRates && taxAmounts.length === 1 && !lines.some((line) => externalTaxLabel.test(line))) {
+    const [amount] = taxAmounts;
+    const hasIncludedTax = taxBases.some(({ index }) =>
+      rows.slice(index, index + 4).some((line) => includedTaxLabel.test(line)));
+    const products = extractReceiptProductRows(rows.slice(0, taxBases[0].index))
+      .filter((row) => row.hasPriceEvidence && !/^[A-Za-z\d\s]+$/.test(row.name));
+    const itemSumMatches = products.length >= 2 &&
+      !lines.some((line) => /値\s*引|割\s*引|クーポン/.test(line)) &&
+      products.reduce((sum, row) => sum + row.amount, 0) === amount;
+    const markedReducedRatePrices = rows.slice(Math.max(0, taxBases[0].index - 8), taxBases[0].index)
+      .filter((line) => /軽\s*$/.test(line))
+      .flatMap((line) => extractCurrencyAmounts(line));
+    const expectedIncludedTax = amount * 8 / 108;
+    const corroboratedReducedRate = taxBases[0].rate === 8 &&
+      markedReducedRatePrices.length >= 2 &&
+      !lines.some((line) => /値\s*引|割\s*引|クーポン/.test(line)) &&
+      markedReducedRatePrices.reduce((sum, price) => sum + price, 0) === amount &&
+      rows.slice(taxBases[0].index + 1, taxBases[0].index + 4).some((line) => {
+        const tax = readBreakdownAmount(line);
+        return tax !== null && Math.abs(tax - expectedIncludedTax) < 1;
+      });
+    if (corroboratedReducedRate ||
+      (hasIncludedTax && (itemSumMatches || extractReceiptProductRows(lines).length === 0))) {
+      onEvidence?.("taxBase");
+      return amount;
     }
   }
 
-  return extractRepeatedCurrencyAmount(lines);
+  onEvidence?.(hasMultipleRates ? "multipleTaxRates" :
+    taxBases.length > 0 ? "taxBaseInsufficientEvidence" : "noEligibleAmount", taxAmounts);
+  return null;
 }
 
 export function toClientOCRResult(result: ReceiptOCRResult): ClientOCRResult {
@@ -1665,12 +1958,6 @@ function hasNonMonetaryAggregateSuffix(value: string, keywordIndex: number, keyw
   }
 
   return !uniqueAmountMatches.some((match) => match.index > firstAmount.index);
-}
-
-function isNonMonetaryTotalLine(value: string) {
-  const normalized = value.normalize("NFKC");
-  return /(?:ポイント|マイル|残\s*高|獲\s*得|加\s*算|利用|使用|還\s*元)/i.test(normalized)
-    && /(?:合\s*計|計|総\s*額|金\s*額)/i.test(normalized);
 }
 
 function cleanShopName(value: string) {
@@ -1726,7 +2013,8 @@ function extractPrioritizedTotalAmount(value: string) {
     ),
   );
   return (
-    directlyAfterKeyword?.amount ??
+    (directlyAfterKeyword && (directlyAfterKeyword.hasCurrency ||
+      !candidates.some((candidate) => candidate.hasCurrency)) ? directlyAfterKeyword.amount : undefined) ??
     candidates.find((candidate) => candidate.hasCurrency)?.amount ??
     candidates[0]?.amount ??
     null
@@ -1764,33 +2052,34 @@ function hasInvalidAmountSuffix(value: string) {
   );
 }
 
-function extractRepeatedCurrencyAmount(lines: string[]) {
+function extractRepeatedCurrencyAmount(lines: string[], breakdownAmounts: Set<number>) {
   const counts = new Map<number, number>();
-
-  for (const line of lines) {
-    if (nonTotalAmountLine.test(line)) {
+  for (const [index, line] of lines.entries()) {
+    const trimmed = line.trim();
+    const previous = lines[index - 1] ?? "";
+    if (cashLabel.test(line) || changeLabel.test(line) ||
+      ((cashLabel.test(previous) || changeLabel.test(previous)) &&
+        !extractCurrencyAmounts(previous).length && !/\d/.test(previous))) {
       continue;
     }
-    if (totalKeywords.test(line)) {
+    if (nonTotalAmountLine.test(line) || taxBaseLabel.test(line) || /^\s*外\s*$/.test(previous) ||
+      totalKeywords.test(line) || /^\(|\)$/.test(trimmed) ||
+      /^[\s(]*(?:小\s*計|(?:内\s*)?消\s*費\s*税)\s*$/.test(previous)) {
+      for (const amount of extractCurrencyAmounts(line)) breakdownAmounts.add(amount);
+      if (bareAmountLine.test(trimmed)) {
+        const amount = extractPrioritizedTotalAmount(trimmed);
+        if (amount !== null) breakdownAmounts.add(amount);
+      }
       continue;
     }
-    const parsedProduct = parseReceiptProductPrice(line);
-    if (parsedProduct?.name) {
-      // Repeated product prices are not evidence of the final total.
-      continue;
-    }
+    if (parseReceiptProductPrice(line)?.name) continue;
     for (const amount of new Set(extractCurrencyAmounts(line))) {
       counts.set(amount, (counts.get(amount) ?? 0) + 1);
     }
   }
-
-  const repeated = [...counts.entries()]
-    .filter(([, count]) => count >= 2)
-    .sort(([amountA, countA], [amountB, countB]) =>
-      countB - countA || amountB - amountA,
-    );
-
-  return repeated[0]?.[0] ?? null;
+  const eligible = [...counts].filter(([amount, count]) => count >= 2 && !breakdownAmounts.has(amount));
+  // Multiple unexplained repeated amounts are ambiguous.
+  return eligible.length === 1 ? eligible[0][0] : null;
 }
 
 export function calculateReceiptImageSize(width: number, height: number) {
