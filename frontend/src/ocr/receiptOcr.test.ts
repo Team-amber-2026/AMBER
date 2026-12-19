@@ -1081,6 +1081,33 @@ describe("receipt OCR recognition passes", () => {
     }
   });
 
+  it("keeps a same-line total followed by an unrelated three-digit number", () => {
+    expect(extractTotalAmount("合計 ¥500\n100\nお預り ¥1000\nお釣り ¥500")).toBe(500);
+    expect(extractTotalAmount("合計 ¥500\n100")).toBe(500);
+    expect(extractTotalAmount("2数\n¥1200\n消費税\n:¥120\n合計\n¥1\n320")).toBe(1320);
+  });
+
+  it("separates a same-line tax breakdown from the total", () => {
+    expect(extractTotalAmount("合計 1200 税額 ¥109")).toBe(1200);
+    expect(extractTotalAmount("合計 1200 消費税 ¥109")).toBe(1200);
+  });
+
+  it("reads a small adjacent total without a currency marker", () => {
+    expect(extractTotalAmount("合計\n80")).toBe(80);
+  });
+
+  it("keeps independent repeated totals when cash equals the amount payable", () => {
+    expect(extractTotalAmount("¥1000\n¥1000\n現金 ¥1000\nお釣り ¥0")).toBe(1000);
+    expect(extractTotalAmount("¥1000\n現金\n¥1000\nお釣り ¥0")).toBeNull();
+  });
+
+  it("requires external tax evidence before adding tax to a subtotal", () => {
+    expect(extractTotalAmount("税込小計 ¥1100\n消費税 ¥100\n合計 ¥1")).toBe(1);
+    expect(extractTotalAmount("小計 ¥1100\n消費税 ¥100\n合計 ¥1")).toBe(1);
+    expect(extractTotalAmount("税抜小計 ¥1100\n消費税 ¥110\n合計 ¥1")).toBe(1210);
+    expect(extractTotalAmount("小計 ¥1100\n外消費税 ¥110\n合計 ¥1")).toBe(1210);
+  });
+
   it("does not treat a repeated subtotal as the amount payable", () => {
     expect(extractTotalAmount("小計 ¥1000\n¥1000\n¥1000※")).toBeNull();
   });
@@ -1097,7 +1124,7 @@ describe("receipt OCR recognition passes", () => {
 
   it("uses a nearby subtotal and tax to recover a truncated prefixed amount", () => {
     const diagnostic = vi.fn();
-    expect(extractTotalCandidate("小計\n2数\n¥1,730\n消費税\n¥173\n合計 ¥1", [], 90, diagnostic))
+    expect(extractTotalCandidate("小計\n2数\n¥1,730\n消費税\n¥173\n合計 ¥1\n現金 ¥2,000\nお釣り ¥97", [], 90, diagnostic))
       .toEqual({ value: 1903, confidence: 90, evidence: "labeledTotal" });
     expect(diagnostic).toHaveBeenCalledWith("subtotalPlusTax");
     expect(extractTotalAmount("小計 ¥1000\n消費税 ¥100\n値引 ¥300\n合計 ¥80")).toBe(80);
@@ -1123,7 +1150,7 @@ describe("receipt OCR recognition passes", () => {
   it("reads a currency amount separated from the total label by a blank OCR line", () => {
     expect(extractTotalAmount("合計\n\n¥16, 730\nお預り")).toBe(16730);
     expect(extractTotalAmount("合計\n\nお預り\n¥16,730")).toBeNull();
-    expect(extractTotalAmount("合計\n\n¥5\n\n458\nお預り ¥6,058")).toBe(5458);
+    expect(extractTotalAmount("合計\n\n¥5\n\n458\nお預り ¥6,058\nお釣り ¥600")).toBe(5458);
     expect(extractTotalAmount("合計 ¥5\nお預り ¥458")).toBe(5);
     expect(extractTotalAmount("合計 ¥1,200\n総額\n999")).toBe(1200);
   });

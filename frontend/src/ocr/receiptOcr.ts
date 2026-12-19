@@ -1702,6 +1702,9 @@ function selectLabeledTotal(lines: string[]) {
   return totals.filter((total) => !isWeakAdjacentTotal(total, lines)).at(-1) ?? totals.at(-1);
 }
 
+const cashLabel = /(?:現\s*金|(?:お\s*)?預\s*(?:か\s*)?り)/;
+const changeLabel = /(?:お\s*(?:釣\s*り?|つ\s*り|的\s*り)|釣\s*(?:り|銭))/;
+
 function extractLabeledTotals(lines: string[]) {
   const totals: Array<{ value: number; labelIndex: number; amountIndex: number; evidence: TotalEvidence }> = [];
 
@@ -1716,27 +1719,31 @@ function extractLabeledTotals(lines: string[]) {
     }
 
     const afterKeyword = line.slice(keywordMatch.index + keywordMatch[0].length)
-      .split(/(?:お\s*預|預\s*り|お\s*釣|お\s*つ\s*り|現\s*金|小\s*計|内\s*消\s*費\s*税|内\s*税)/)[0];
+      .split(/(?:お\s*預|預\s*り|お\s*釣|お\s*つ\s*り|現\s*金|小\s*計|(?:内\s*|外\s*)?消\s*費\s*税|税\s*額|内\s*税)/)[0];
     const sameLineAmount = extractPrioritizedTotalAmount(afterKeyword);
     const nextIndex = nextNonblankTotalLine(lines, index);
     const nextLine = lines[nextIndex]?.trim() ?? "";
-    const nextLineAmount = bareAmountLine.test(nextLine) && !/^\d{1,2}$/.test(nextLine)
+    const looksLikeItemCount = /^\d{1,2}$/.test(nextLine) &&
+      !!parseReceiptProductPrice(lines[nextNonblankTotalLine(lines, nextIndex)] ?? "")?.name;
+    const nextLineAmount = bareAmountLine.test(nextLine) && !looksLikeItemCount
       ? extractPrioritizedTotalAmount(nextLine)
       : null;
     const head = (sameLineAmount !== null ? afterKeyword : nextLine).trim();
     const headMatch = /^[¥\\Y]\s*([1-9]\d{0,2})$/.exec(head);
     const tailIndex = sameLineAmount !== null ? nextIndex : nextNonblankTotalLine(lines, nextIndex);
     const tail = lines[tailIndex]?.trim() ?? "";
-    if (headMatch && /^\d{3}$/.test(tail)) {
+    const corroborated = totalFromAdjacentSubtotalAndTax(lines, index);
+    const joined = headMatch && /^\d{3}$/.test(tail) ? Number(headMatch[1] + tail) : null;
+    if (joined !== null && (joined === corroborated ||
+      matchesCashAndChange(lines, tailIndex, joined) || confirmsSplitTotalWithTax(lines, index, joined))) {
       totals.push({
-        value: Number(headMatch[1] + tail),
+        value: joined,
         labelIndex: index, amountIndex: tailIndex, evidence: "splitLineLabel",
       });
       continue;
     }
 
     const value = sameLineAmount ?? nextLineAmount;
-    const corroborated = totalFromAdjacentSubtotalAndTax(lines, index);
     // A truncated prefix of a verified total is common when an OCR column splits.
     if (corroborated !== null && (value === null ||
       (value !== corroborated && String(corroborated).startsWith(String(value))))) {
@@ -1759,20 +1766,57 @@ function nextNonblankTotalLine(lines: string[], index: number) {
   return next;
 }
 
+function confirmsSplitTotalWithTax(lines: string[], labelIndex: number, total: number) {
+  const [subtotalLabel, subtotalText, taxLabel, taxText] = lines
+    .slice(Math.max(0, labelIndex - 9), labelIndex)
+    .map((line) => line.trim()).filter(Boolean).slice(-4);
+  if (!taxText || !/^(?:外\s*)?消\s*費\s*税$/.test(taxLabel) || /税\s*込/.test(subtotalLabel)) {
+    return false;
+  }
+  const subtotal = readBreakdownAmount(subtotalText);
+  // OCR may leave one stray character before the currency marker.
+  const tax = readBreakdownAmount(taxText.replace(/^[^\d¥\\Y]\s*(?=[¥\\Y])/, ""));
+  return subtotal !== null && tax !== null && subtotal + tax === total &&
+    [8, 10].some((rate) => Math.abs(subtotal * rate / 100 - tax) < 1);
+}
+
+function matchesCashAndChange(lines: string[], totalIndex: number, total: number) {
+  const payment = lines.slice(totalIndex + 1, totalIndex + 16).filter((line) => line.trim());
+  const changeIndex = payment.findIndex((line) => changeLabel.test(line));
+  if (changeIndex < 1) return false;
+  const changeText = payment[changeIndex].split(changeLabel)[1].trim() || payment[changeIndex + 1]?.trim() || "";
+  const change = /^[¥\\Y]?\s*0(?:\s*円)?$/.test(changeText) ? 0 : readBreakdownAmount(changeText);
+  if (change === null) return false;
+
+  const cashIndex = payment.findIndex((line) => cashLabel.test(line));
+  if (cashIndex >= changeIndex) return false;
+  const cashText = cashIndex < 0
+    ? payment[changeIndex - 1].trim()
+    : payment[cashIndex].split(cashLabel)[1].trim() ||
+      (cashIndex + 1 < changeIndex ? payment[cashIndex + 1].trim() : "");
+  // A currency-only amount directly above the change can supply a missing cash label.
+  if (cashIndex < 0 && !/^[¥\\Y]|円$/.test(cashText)) return false;
+  return readBreakdownAmount(cashText) === total + change;
+}
+
 function totalFromAdjacentSubtotalAndTax(lines: string[], labelIndex: number) {
   // Require a contiguous summary at the end of the item list, with no
   // intervening discount, payment or included-tax breakdown.
   const summary = lines.slice(Math.max(0, labelIndex - 7), labelIndex).join("\n");
   const amount = "(?:[¥\\\\]\\s*)?(\\d{1,3}(?:,\\s*\\d{3})+|\\d+)(?:\\s*円)?";
   const pattern = new RegExp(
-    "小\\s*計(?:[ \\t]+\\d+\\s*(?:点|個|品|数))?\\s*(?:\\d+\\s*(?:点|個|品|数)\\s*)?" +
-    amount + "\\s*(?:外\\s*)?消\\s*費\\s*税\\s*" + amount + "\\s*$",
+    "^\\s*(税\\s*抜(?:き)?\\s*)?小\\s*計(?:[ \\t]+\\d+\\s*(?:点|個|品|数))?\\s*(?:\\d+\\s*(?:点|個|品|数)\\s*)?" +
+    amount + "\\s*(外\\s*)?消\\s*費\\s*税\\s*" + amount + "\\s*(?![\\s\\S])",
+    "m",
   );
   const match = pattern.exec(summary);
   if (!match) return null;
-  const [subtotal, tax] = match.slice(1).map((value) => Number(value.replace(/[,\s]/g, "")));
-  return tax > 0 && tax <= subtotal * 0.1 && Number.isSafeInteger(subtotal + tax)
-    ? subtotal + tax : null;
+  const [, netLabel, subtotalText, externalLabel, taxText] = match;
+  const subtotal = Number(subtotalText.replace(/[,\s]/g, ""));
+  const tax = Number(taxText.replace(/[,\s]/g, ""));
+  const total = subtotal + tax;
+  if (tax <= 0 || tax > subtotal * 0.1 || !Number.isSafeInteger(total)) return null;
+  return netLabel || externalLabel || matchesCashAndChange(lines, labelIndex, total) ? total : null;
 }
 
 const taxBaseLabel = /^\s*\(?\s*(\d{1,2})\s*%\s*(?:対\s*象|対|TH|T\s*H)/i;
@@ -2012,9 +2056,14 @@ function extractRepeatedCurrencyAmount(lines: string[], breakdownAmounts: Set<nu
   for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
     const previous = lines[index - 1] ?? "";
+    if (cashLabel.test(line) || changeLabel.test(line) ||
+      ((cashLabel.test(previous) || changeLabel.test(previous)) &&
+        !extractCurrencyAmounts(previous).length && !/\d/.test(previous))) {
+      continue;
+    }
     if (nonTotalAmountLine.test(line) || taxBaseLabel.test(line) || /^\s*外\s*$/.test(previous) ||
       totalKeywords.test(line) || /^\(|\)$/.test(trimmed) ||
-      /^[\s(]*(?:小\s*計|(?:内\s*)?消\s*費\s*税|お\s*預\s*り|お\s*釣\s*り)\s*$/.test(previous)) {
+      /^[\s(]*(?:小\s*計|(?:内\s*)?消\s*費\s*税)\s*$/.test(previous)) {
       for (const amount of extractCurrencyAmounts(line)) breakdownAmounts.add(amount);
       if (bareAmountLine.test(trimmed)) {
         const amount = extractPrioritizedTotalAmount(trimmed);
